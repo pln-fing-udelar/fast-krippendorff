@@ -338,7 +338,7 @@ def test_missing_value_sentinels_numeric() -> None:
             [1, 2, NA()],
             [1, None, 2],
             [NAType(), 2, 2],
-            [np.datetime64("NaT"), np.timedelta64("NaT"), 2],
+            [np.datetime64("NaT", "ns"), np.timedelta64("NaT", "ns"), 2],
         ],
         dtype=object,
     )
