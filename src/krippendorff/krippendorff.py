@@ -1879,7 +1879,7 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
     if not (np.all(np.isfinite(d)) and np.all(d >= 0)):
         return None
     max_exact = _max_exact_int(dtype)
-    if d.max() > dtype.type(max_exact):
+    if np.max(d) > dtype.type(max_exact):
         return None
     if np.all(d == np.floor(d)):
         d_scale = 1
@@ -1892,7 +1892,7 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
         else:
             return None
 
-    max_d = int(d_int.max())
+    max_d = int(np.max(d_int))
     if max_d > max_exact:
         return None
     scale_l = _bounded_lcm(pairable[valid_units] - 1, max_exact)
@@ -1900,7 +1900,7 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
         return None
 
     n_units = counts.shape[0]
-    max_m = int(pairable[valid_units].max())
+    max_m = int(np.max(pairable[valid_units]))
     max_n = n_units * max_m
     max_denom_e = max_n * max_n * max_d
     if max_n > max_exact or max_m * max_m * max_d > max_exact or (not has_ref and max_denom_e > max_exact):
@@ -2321,7 +2321,7 @@ def bootstrap_ci(  # noqa: C901
     if is_marginal_dep:
         assert diag_idx is not None
         max_exact_dt = _max_exact_int(dtype_dt)
-        max_n_md = n_units * int(pairable[valid_units].max())
+        max_n_md = n_units * int(np.max(pairable[valid_units]))
         cand_l_md = _bounded_lcm(pairable[valid_units] - 1, max_exact_dt)
         if cand_l_md is not None and cand_l_md * max_n_md <= max_exact_dt:
             scale_md = np.where(valid_units, cand_l_md // np.maximum(pairable - 1, 1), 0).astype(dtype_dt, copy=False)
