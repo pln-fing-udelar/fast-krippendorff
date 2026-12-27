@@ -238,9 +238,7 @@ def test_package_exports() -> None:
         "MetricResultScalarType",
         "ValueScalarType",
         "alpha",
-        "alpha_table",
         "bootstrap_ci",
-        "bootstrap_ci_table",
         "table_to_value_counts",
     ]:
         assert hasattr(krippendorff, name)

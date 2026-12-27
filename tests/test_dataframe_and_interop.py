@@ -11,9 +11,7 @@ from krippendorff import (
     AlphaResult,
     BootstrapResult,
     alpha,
-    alpha_table,
     bootstrap_ci,
-    bootstrap_ci_table,
     table_to_value_counts,
 )
 
@@ -147,8 +145,8 @@ class MockDataFrameWithValues:
         self.values = np.array([data[k] for k in self.columns]).T
 
 
-class MockNA:
-    """Simulates pandas.NA or pandas.NaT."""
+class NA:
+    """Simulates a generic NA sentinel."""
 
     def __repr__(self) -> str:
         return "<NA>"
@@ -334,12 +332,13 @@ def test_invalid_coders_axis_error() -> None:
 
 
 def test_missing_value_sentinels_numeric() -> None:
-    # Test pandas NA, NAType, None, np.nan in numeric object arrays
+    # Test pandas NA, NAType, None, np.nan, and NumPy NaT in numeric object arrays
     data_with_na = np.array(
         [
-            [1, 2, MockNA()],
+            [1, 2, NA()],
             [1, None, 2],
             [NAType(), 2, 2],
+            [np.datetime64("NaT"), np.timedelta64("NaT"), 2],
         ],
         dtype=object,
     )
@@ -347,6 +346,7 @@ def test_missing_value_sentinels_numeric() -> None:
         [1.0, 2.0, np.nan],
         [1.0, np.nan, 2.0],
         [np.nan, 2.0, 2.0],
+        [np.nan, np.nan, 2.0],
     ]
     alpha_na = alpha(data_with_na, level_of_measurement="interval")
     alpha_eq = alpha(data_equivalent, level_of_measurement="interval")
@@ -357,7 +357,7 @@ def test_missing_value_sentinels_string() -> None:
     # Test pandas NA and None in string object arrays
     data_with_na = np.array(
         [
-            ["yes", "no", MockNA()],
+            ["yes", "no", NA()],
             ["yes", None, "no"],
             [NaTType(), "no", "no"],
         ],
@@ -374,7 +374,7 @@ def test_missing_value_sentinels_string() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Long / Tidy Tabular Format (alpha_table, bootstrap_ci_table, table_to_value_counts)
+# Long / Tidy Tabular Format (alpha/bootstrap_ci column kwargs, table_to_value_counts)
 # ---------------------------------------------------------------------------
 
 
@@ -389,25 +389,9 @@ def test_table_to_value_counts_and_alpha_table_dict_columns() -> None:
     assert list(dom) == [1, 2, 3, 4]
 
     expected_alpha = alpha([[1, 2, 3], [1, 2, 4]], level_of_measurement="interval")
-    res_table = alpha_table(
-        table, coder_col="rater", unit_col="item", value_col="score", level_of_measurement="interval"
-    )
-    assert np.isclose(res_table, expected_alpha)
-
-    # Calling alpha directly with table column args
     res_direct = alpha(table, coder_col="rater", unit_col="item", value_col="score", level_of_measurement="interval")
     assert np.isclose(res_direct, expected_alpha)
 
-    # Calling bootstrap_ci_table
-    res_boot_table = bootstrap_ci_table(
-        table,
-        coder_col="rater",
-        unit_col="item",
-        value_col="score",
-        level_of_measurement="interval",
-        random_state=42,
-        return_distribution=True,
-    )
     res_boot_direct = bootstrap_ci(
         table,
         coder_col="rater",
@@ -417,10 +401,9 @@ def test_table_to_value_counts_and_alpha_table_dict_columns() -> None:
         random_state=42,
         return_distribution=True,
     )
-    assert isinstance(res_boot_table, BootstrapResult)
-    assert np.isclose(res_boot_table.alpha, expected_alpha)
+    assert isinstance(res_boot_direct, BootstrapResult)
     assert np.isclose(res_boot_direct.alpha, expected_alpha)
-    assert res_boot_table.resamples is not None
+    assert res_boot_direct.resamples is not None
 
 
 def test_alpha_table_dataframe_mock() -> None:
@@ -432,11 +415,11 @@ def test_alpha_table_dataframe_mock() -> None:
         }
     )
     expected_alpha = alpha([["pos", "neg"], ["pos", "pos"]], level_of_measurement="nominal")
-    res = alpha_table(df, coder_col="annotator", unit_col="document", value_col="label", level_of_measurement="nominal")
+    res = alpha(df, coder_col="annotator", unit_col="document", value_col="label", level_of_measurement="nominal")
     assert np.isclose(res, expected_alpha)
 
     # return_components=True
-    comp = alpha_table(
+    comp = alpha(
         df,
         coder_col="annotator",
         unit_col="document",
@@ -456,7 +439,7 @@ def test_alpha_table_records_and_tuples() -> None:
         {"c": 1, "u": "y", "v": 20},
         {"c": 2, "u": "y", "v": 30},
     ]
-    res_records = alpha_table(records, coder_col="c", unit_col="u", value_col="v", level_of_measurement="interval")
+    res_records = alpha(records, coder_col="c", unit_col="u", value_col="v", level_of_measurement="interval")
     expected = alpha([[10, 20], [10, 30]], level_of_measurement="interval")
     assert np.isclose(res_records, expected)
 
@@ -467,19 +450,19 @@ def test_alpha_table_records_and_tuples() -> None:
         (1, "y", 20),
         (2, "y", 30),
     ]
-    res_tuples = alpha_table(tuples, coder_col=0, unit_col=1, value_col=2, level_of_measurement="interval")
+    res_tuples = alpha(tuples, coder_col=0, unit_col=1, value_col=2, level_of_measurement="interval")
     assert np.isclose(res_tuples, expected)
 
 
 def test_table_missing_values_ignored() -> None:
     table = {
-        "coder": ["c1", "c2", "c3", "c1", "c2", "c3"],
-        "unit": ["u1", "u1", "u1", "u2", "u2", "u2"],
-        "value": [1, 1, MockNA(), None, 2, 2],
+        "coder": ["c1", "c2", "c3", None, "c1", "c2", "c3", "c1"],
+        "unit": ["u1", "u1", "u1", "u1", "u2", "u2", "u2", None],
+        "value": [1, 1, NA(), 1, None, 2, 2, 2],
     }
     vc, dom = table_to_value_counts(table, coder_col="coder", unit_col="unit", value_col="value")
-    # Unit u1: c1 and c2 rated 1, c3 is missing -> count for 1 is 2
-    # Unit u2: c1 is missing, c2 and c3 rated 2 -> count for 2 is 2
+    # Unit u1: c1 and c2 rated 1, c3 is missing, row with coder=None ignored -> count for 1 is 2
+    # Unit u2: c1 is missing, c2 and c3 rated 2, row with unit=None ignored -> count for 2 is 2
     assert vc.tolist() == [[2, 0], [0, 2]]
     assert list(dom) == [1, 2]
 
@@ -641,7 +624,7 @@ def test_custom_row_indexed_table() -> None:
             {"rater": "c2", "item": "u2", "score": 2},
         ]
     )
-    res = alpha_table(table, coder_col="rater", unit_col="item", value_col="score")
+    res = alpha(table, coder_col="rater", unit_col="item", value_col="score")
     assert np.isclose(res, 1.0)
 
 
@@ -663,7 +646,7 @@ def test_bootstrap_ci_table_with_value_domain() -> None:
         "item": ["u1", "u2", "u1", "u2"],
         "score": [1, 2, 1, 2],
     }
-    res = bootstrap_ci_table(
+    res = bootstrap_ci(
         table,
         coder_col="rater",
         unit_col="item",
@@ -684,7 +667,7 @@ def test_extract_table_columns_2d_numpy_array() -> None:
             [2, 20, 2],
         ]
     )
-    res = alpha_table(table_arr, coder_col=0, unit_col=1, value_col=2, level_of_measurement="interval")
+    res = alpha(table_arr, coder_col=0, unit_col=1, value_col=2, level_of_measurement="interval")
     expected = alpha([[1, 1], [2, 2]], level_of_measurement="interval")
     assert np.isclose(res, expected)
 
@@ -711,7 +694,7 @@ def test_table_string_ratings_require_domain_for_non_nominal() -> None:
     }
     # Non-nominal level of measurement without explicit value_domain must raise ValueError
     with pytest.raises(ValueError, match="When using strings, an ordered value_domain is required"):
-        alpha_table(table, coder_col="coder", unit_col="unit", value_col="value", level_of_measurement="ordinal")
+        alpha(table, coder_col="coder", unit_col="unit", value_col="value", level_of_measurement="ordinal")
 
     with pytest.raises(ValueError, match="When using strings, an ordered value_domain is required"):
         table_to_value_counts(
@@ -734,14 +717,6 @@ def test_table_with_all_reliability_data_unions_unseen_reference_categories() ->
         ]
     )
     # Without explicit value_domain, domain should union categories from table and reference data
-    res_table = alpha_table(
-        subsample_table,
-        coder_col="coder",
-        unit_col="unit",
-        value_col="value",
-        all_reliability_data=reference_matrix,
-        level_of_measurement="interval",
-    )
     res_direct = alpha(
         subsample_table,
         coder_col="coder",
@@ -755,7 +730,6 @@ def test_table_with_all_reliability_data_unions_unseen_reference_categories() ->
         all_reliability_data=reference_matrix,
         level_of_measurement="interval",
     )
-    assert np.isclose(res_table, expected)
     assert np.isclose(res_direct, expected)
 
 
@@ -863,7 +837,7 @@ def test_table_and_dict_uncovered_error_branches() -> None:
 
     # 8. Column-accessible table propagates KeyError when column is missing
     with pytest.raises(KeyError, match=re.escape("missing_col")):
-        alpha_table(
+        alpha(
             {"coder": [1, 2], "unit": ["u1", "u2"], "value": [10, 20]},
             coder_col="missing_col",
             unit_col="unit",
@@ -1028,13 +1002,13 @@ def test_reject_nested_mapping_reference_data() -> None:
 def test_table_with_iterator_columns() -> None:
     # Copilot review finding (discussion_r4278767388):
     # For a mapping whose columns are single-use iterators, extracting columns must not exhaust
-    # them before table_to_value_counts() is called.
+    # them before converting to value counts.
     table = {
         "coder": iter(["c1", "c2", "c1", "c2"]),
         "unit": iter(["u1", "u1", "u2", "u2"]),
         "val": iter([1, 1, 2, 3]),
     }
-    res_table = alpha_table(table, coder_col="coder", unit_col="unit", value_col="val", level_of_measurement="nominal")
+    res_table = alpha(table, coder_col="coder", unit_col="unit", value_col="val", level_of_measurement="nominal")
     assert np.isclose(res_table, 0.4)
 
     table_boot = {
@@ -1042,7 +1016,7 @@ def test_table_with_iterator_columns() -> None:
         "unit": iter(["u1", "u1", "u2", "u2"]),
         "val": iter([1, 1, 2, 3]),
     }
-    res_boot = bootstrap_ci_table(
+    res_boot = bootstrap_ci(
         table_boot,
         coder_col="coder",
         unit_col="unit",
@@ -1186,7 +1160,7 @@ def test_bootstrap_ci_reusable_iterator_reference_inputs() -> None:
 def test_table_with_record_iterator() -> None:
     # Copilot review finding:
     # Single-pass traversal in _extract_table_columns handles one-shot record iterators
-    # in table_to_value_counts(), alpha_table(), and bootstrap_ci_table().
+    # in table_to_value_counts(), alpha(), and bootstrap_ci().
     records = [
         {"coder": "c1", "unit": "u1", "val": 1},
         {"coder": "c2", "unit": "u1", "val": 1},
@@ -1198,12 +1172,12 @@ def test_table_with_record_iterator() -> None:
     assert np.array_equal(vc, [[2, 0], [0, 2]])
     assert np.array_equal(dom, [1, 2])
 
-    res_alpha = alpha_table(
+    res_alpha = alpha(
         iter(records), coder_col="coder", unit_col="unit", value_col="val", level_of_measurement="nominal"
     )
     assert np.isclose(res_alpha, 1.0)
 
-    res_ci = bootstrap_ci_table(
+    res_ci = bootstrap_ci(
         iter(records),
         coder_col="coder",
         unit_col="unit",
@@ -1241,14 +1215,6 @@ def test_sentinel_supports_none_valued_column_labels() -> None:
     assert np.array_equal(dom, [1, 2])
 
     assert np.isclose(
-        alpha_table(table, coder_col=None, unit_col="unit", value_col="value", level_of_measurement="nominal"), 1.0
-    )
-    res_ci_table = bootstrap_ci_table(
-        table, coder_col=None, unit_col="unit", value_col="value", level_of_measurement="nominal", random_state=42
-    )
-    assert np.isclose(res_ci_table.alpha, 1.0)
-
-    assert np.isclose(
         alpha(table, coder_col=None, unit_col="unit", value_col="value", level_of_measurement="nominal"), 1.0
     )
     res_ci = bootstrap_ci(
@@ -1259,13 +1225,13 @@ def test_sentinel_supports_none_valued_column_labels() -> None:
     # None as unit_col
     table_u = {"coder": ["c1", "c2", "c1", "c2"], None: ["u1", "u1", "u2", "u2"], "value": [1, 1, 2, 2]}
     assert np.isclose(
-        alpha_table(table_u, coder_col="coder", unit_col=None, value_col="value", level_of_measurement="nominal"), 1.0
+        alpha(table_u, coder_col="coder", unit_col=None, value_col="value", level_of_measurement="nominal"), 1.0
     )
 
     # None as value_col
     table_v = {"coder": ["c1", "c2", "c1", "c2"], "unit": ["u1", "u1", "u2", "u2"], None: [1, 1, 2, 2]}
     assert np.isclose(
-        alpha_table(table_v, coder_col="coder", unit_col="unit", value_col=None, level_of_measurement="nominal"), 1.0
+        alpha(table_v, coder_col="coder", unit_col="unit", value_col=None, level_of_measurement="nominal"), 1.0
     )
 
     # Partial arguments with None selector must raise
@@ -1407,14 +1373,14 @@ def test_iterator_backed_columns_overlapping_selectors() -> None:
     np.testing.assert_array_equal(counts, np.array([[1, 1], [1, 1]]))
     np.testing.assert_array_equal(domain, np.array([1, 2]))
 
-    # alpha_table
-    res_alpha = alpha_table(
+    # alpha
+    res_alpha = alpha(
         make_table(), coder_col="coder", unit_col="unit", value_col="coder", level_of_measurement="nominal"
     )
     assert np.isclose(res_alpha, -0.5)
 
-    # bootstrap_ci_table
-    res_ci = bootstrap_ci_table(
+    # bootstrap_ci
+    res_ci = bootstrap_ci(
         make_table(),
         coder_col="coder",
         unit_col="unit",
@@ -1623,13 +1589,275 @@ def test_coverage_edge_cases() -> None:
     ):
         alpha({0: {0: True, 1: False}, 1: {0: True, 1: False}}, level_of_measurement="interval")
 
-    # 7. Unhashable column selector in table with column accessibility
+
+def test_table_unhashable_column_selectors() -> None:
+    # Unhashable column selector in table with column accessibility (end-to-end)
     class TableWithUnhashableCols:
         def __init__(self) -> None:
             self.columns = [["c"], ["u"], ["v"]]
 
-        def __getitem__(self, key: Any) -> list[int]:
-            return [1, 2]
+        def __getitem__(self, key: Any) -> list[Any]:
+            if key == ["c"]:
+                return ["c1", "c2", "c1", "c2"]
+            if key == ["u"]:
+                return ["u1", "u1", "u2", "u2"]
+            if key == ["v"]:
+                return [1, 1, 2, 2]
+            raise KeyError(key)
 
     c, u, v = krippendorff.krippendorff._extract_table_columns(TableWithUnhashableCols(), ["c"], ["u"], ["v"])
-    assert c == [1, 2] and u == [1, 2] and v == [1, 2]
+    assert c == ["c1", "c2", "c1", "c2"] and u == ["u1", "u1", "u2", "u2"] and v == [1, 1, 2, 2]
+    assert np.isclose(
+        alpha(
+            TableWithUnhashableCols(), coder_col=["c"], unit_col=["u"], value_col=["v"], level_of_measurement="nominal"
+        ),
+        1.0,
+    )
+    assert np.isclose(
+        bootstrap_ci(
+            TableWithUnhashableCols(),
+            coder_col=["c"],
+            unit_col=["u"],
+            value_col=["v"],
+            level_of_measurement="nominal",
+            n_resamples=10,
+            random_state=42,
+        ).alpha,
+        1.0,
+    )
+
+
+def test_to_domain_array_sets_generators_and_dict_keys() -> None:
+    # Sets, generators, and dict_keys of str/bytes must convert to 1-D arrays (not 0-D object arrays)
+    for dom in ({"a", "b"}, (x for x in ["a", "b"]), {"a": 1, "b": 2}.keys()):
+        arr = krippendorff.krippendorff._to_domain_array(dom)
+        assert arr.ndim == 1
+        assert set(arr.tolist()) == {"a", "b"}
+
+    for dom_b in ({b"x", b"y"}, (x for x in [b"x", b"y"]), {b"x": 1, b"y": 2}.keys()):
+        arr_b = krippendorff.krippendorff._to_domain_array(dom_b)
+        assert arr_b.ndim == 1
+        assert set(arr_b.tolist()) == {b"x", b"y"}
+
+    assert np.isclose(alpha([["a", "b"], ["a", "b"]], value_domain={"a", "b"}, level_of_measurement="nominal"), 1.0)
+    assert np.isclose(
+        alpha([["a", "b"], ["a", "b"]], value_domain=(x for x in ["a", "b"]), level_of_measurement="nominal"), 1.0
+    )
+    assert np.isclose(
+        alpha([[b"x", b"y"], [b"x", b"y"]], value_domain={b"x": 1, b"y": 2}.keys(), level_of_measurement="nominal"),
+        1.0,
+    )
+
+
+def test_mixed_int_uint64_dataframe_preserves_exact_labels() -> None:
+    # int64 + uint64 DataFrame would coerce to float64 via to_numpy(), merging 2**63 + 1 and 2**63 + 2
+    class MixedIntUintDF:
+        def __init__(self) -> None:
+            self.columns = ["u0", "u1", "u2"]
+            self._cols = {
+                "u0": np.array([-1, -1], dtype=np.int64),
+                "u1": np.array([2**63 + 1, 2**63 + 2], dtype=np.uint64),
+                "u2": np.array([2**63 + 2, 2**63 + 1], dtype=np.uint64),
+            }
+            self.dtypes = [self._cols[c].dtype for c in self.columns]
+
+        def __getitem__(self, key: str) -> np.ndarray:
+            return self._cols[key]
+
+        def to_numpy(self) -> np.ndarray:
+            return np.column_stack([self._cols[c] for c in self.columns])
+
+    df = MixedIntUintDF()
+    assert not krippendorff.krippendorff._is_homogeneous_native_numeric_df(df)
+    assert np.isclose(alpha(df, level_of_measurement="nominal"), 1.0 / 6.0)
+    assert np.isclose(
+        bootstrap_ci(df, level_of_measurement="nominal", n_resamples=10, random_state=42).alpha, 1.0 / 6.0
+    )
+
+
+def test_mixed_int_float_and_polars_dataframe_fast_paths() -> None:
+    # Small native int64 + float64 DataFrame should take the fast .to_numpy() path
+    df_small_mixed = MockDataFrame({"u0": [1, 1], "u1": [2.0, np.nan], "u2": [3, 4]})
+    assert krippendorff.krippendorff._is_homogeneous_native_numeric_df(df_small_mixed)
+    arr_small = krippendorff.krippendorff._to_numpy_array(df_small_mixed)
+    assert np.issubdtype(arr_small.dtype, np.floating)
+    assert np.isclose(alpha(df_small_mixed, level_of_measurement="interval"), alpha([[1, 2.0, 3], [1, np.nan, 4]]))
+
+    # Large native int64 (>= 2**53 or <= -2**53) + float64 DataFrame must NOT take fast path
+    df_large_pos = MockDataFrame({"u0": [0.0, 0.0], "u1": [2**53, 2**53 + 1], "u2": [2**53 + 1, 2**53]})
+    assert not krippendorff.krippendorff._is_homogeneous_native_numeric_df(df_large_pos)
+    df_large_neg = MockDataFrame({"u0": [0.0, 0.0], "u1": [-(2**53), -(2**53) - 1], "u2": [-(2**53) - 1, -(2**53)]})
+    assert not krippendorff.krippendorff._is_homogeneous_native_numeric_df(df_large_neg)
+    assert np.isclose(alpha(df_large_neg, level_of_measurement="nominal"), 1.0 / 6.0)
+
+    # Empty (0-row) mixed int64 + float64 DataFrame with .iloc
+    class EmptyMixedILocDF:
+        def __init__(self) -> None:
+            self.columns = ["u0", "u1"]
+            self.dtypes = [np.dtype("int64"), np.dtype("float64")]
+            self._cols = [np.array([], dtype=np.int64), np.array([], dtype=np.float64)]
+
+            class _ILoc:
+                def __init__(self, cols: list[np.ndarray]) -> None:
+                    self._cols = cols
+
+                def __getitem__(self, item: Any) -> np.ndarray:
+                    return self._cols[item[1]]
+
+            self.iloc = _ILoc(self._cols)
+
+    assert krippendorff.krippendorff._is_homogeneous_native_numeric_df(EmptyMixedILocDF())
+
+    # Mixed native int64 + string DataFrame must NOT take fast path
+    df_int_str = MockDataFrame({"u0": [1, 2], "u1": ["a", "b"]})
+    assert not krippendorff.krippendorff._is_homogeneous_native_numeric_df(df_int_str)
+
+    # Polars-style DataFrame with non-NumPy Float64 / Int32 dtype objects takes the fast .to_numpy() path
+    class Float64:
+        pass
+
+    class Int32:
+        pass
+
+    class MockPolarsNumericDF:
+        def __init__(self) -> None:
+            self.columns = ["u0", "u1", "u2"]
+            self.dtypes = [Float64(), Int32(), Float64()]
+            self.to_numpy_called = False
+
+        def to_numpy(self) -> np.ndarray:
+            self.to_numpy_called = True
+            return np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 4.0]])
+
+    pl_df = MockPolarsNumericDF()
+    assert krippendorff.krippendorff._is_homogeneous_native_numeric_df(pl_df)
+    assert np.isclose(alpha(pl_df, level_of_measurement="interval"), alpha([[1, 2, 3], [1, 2, 4]]))
+    assert pl_df.to_numpy_called
+
+    # Polars-style DataFrame with 64-bit Int64 dtype (not in _FLOAT_SAFE_DF_DTYPES) must NOT take fast path
+    class Int64:
+        pass
+
+    class MockPolarsInt64DF:
+        def __init__(self) -> None:
+            self.columns = ["u0", "u1"]
+            self.dtypes = [Int64(), Float64()]
+
+    assert not krippendorff.krippendorff._is_homogeneous_native_numeric_df(MockPolarsInt64DF())
+
+
+def test_value_counts_validation_and_integer_floats() -> None:
+    # Integer-valued float counts are accepted
+    vc_float = np.array([[2.0, 0.0], [0.0, 2.0]])
+    assert np.isclose(alpha(value_counts=vc_float, level_of_measurement="nominal"), 1.0)
+    assert np.isclose(
+        bootstrap_ci(value_counts=vc_float, level_of_measurement="nominal", n_resamples=10, random_state=42).alpha,
+        1.0,
+    )
+
+    sample = [[0, 1], [0, 1]]
+    assert np.isclose(alpha(sample, all_value_counts=vc_float, level_of_measurement="nominal"), 1.0)
+    assert np.isclose(
+        bootstrap_ci(
+            sample, all_value_counts=vc_float, level_of_measurement="nominal", n_resamples=10, random_state=42
+        ).alpha,
+        1.0,
+    )
+
+    # Invalid counts rejected in both value_counts and all_value_counts
+    invalid_counts_cases: list[Any] = [
+        [[1.5, 0.5], [0.5, 1.5]],
+        [[-1, 3], [0, 2]],
+        [[2.0, np.nan], [0.0, 2.0]],
+        [[2.0, np.inf], [0.0, 2.0]],
+        [[1e30, 0.0], [0.0, 1e30]],
+        np.array([[None, 2], [0, 2]], dtype=object),
+        np.array([[None, None], [None, None]], dtype=object),
+        [[True, False], [False, True]],
+        [["a", "b"], ["c", "d"]],
+    ]
+    for bad in invalid_counts_cases:
+        with pytest.raises(ValueError, match="must contain finite, non-negative integer counts"):
+            alpha(value_counts=bad, level_of_measurement="nominal")
+        with pytest.raises(ValueError, match="must contain finite, non-negative integer counts"):
+            alpha(sample, all_value_counts=bad, level_of_measurement="nominal")
+        with pytest.raises(ValueError, match="must contain finite, non-negative integer counts"):
+            bootstrap_ci(sample, all_value_counts=bad, level_of_measurement="nominal", n_resamples=5, random_state=42)
+
+
+def test_coders_axis_validation_non_matrix_inputs() -> None:
+    # Invalid coders_axis rejected even for value_counts and dict inputs
+    with pytest.raises(ValueError, match="Invalid coders_axis"):
+        alpha(value_counts=[[2, 0], [0, 2]], coders_axis="diagonal")  # ty:ignore[no-matching-overload]
+    with pytest.raises(ValueError, match="Invalid coders_axis"):
+        alpha([{"u1": 1, "u2": 2}, {"u1": 1, "u2": 2}], coders_axis="diagonal")  # ty:ignore[no-matching-overload]
+
+    # Transposing coders_axis is rejected for dict data, and for value_counts or tables without reference data
+    with pytest.raises(
+        ValueError, match=re.escape("coders_axis='columns' is not supported for dict reliability_data.")
+    ):
+        alpha([{"u1": 1, "u2": 2}, {"u1": 1, "u2": 2}], coders_axis="columns")
+    with pytest.raises(
+        ValueError,
+        match=re.escape("coders_axis='columns' is not supported for value_counts without all_reliability_data."),
+    ):
+        alpha(value_counts=[[2, 0], [0, 2]], coders_axis="columns")
+
+    table = {"coder": ["c1", "c2", "c1", "c2"], "unit": ["u1", "u1", "u2", "u2"], "value": [1, 1, 2, 2]}
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "coders_axis='columns' is not supported for tabular reliability_data without all_reliability_data."
+        ),
+    ):
+        alpha(table, coder_col="coder", unit_col="unit", value_col="value", coders_axis="columns")
+
+    # Transposing coders_axis IS allowed when all_reliability_data is provided alongside value_counts or table
+    ref = np.array([[1, 2, 3], [1, 2, 3]])
+    expected_vc = alpha(value_counts=[[2, 0, 0], [0, 2, 0]], value_domain=[1, 2, 3], all_reliability_data=ref)
+    actual_vc = alpha(
+        value_counts=[[2, 0, 0], [0, 2, 0]], value_domain=[1, 2, 3], all_reliability_data=ref.T, coders_axis="columns"
+    )
+    assert np.isclose(actual_vc, expected_vc)
+
+    expected_tbl = alpha(table, coder_col="coder", unit_col="unit", value_col="value", all_reliability_data=ref)
+    actual_tbl = alpha(
+        table,
+        coder_col="coder",
+        unit_col="unit",
+        value_col="value",
+        all_reliability_data=ref.T,
+        coders_axis="columns",
+    )
+    assert np.isclose(actual_tbl, expected_tbl)
+
+
+def test_table_with_all_reliability_data_all_missing_ratings_error() -> None:
+    table = {"coder": ["c1", "c2"], "unit": ["u1", "u1"], "value": [None, np.nan]}
+    ref = np.array([[1, 2], [1, 2]])
+    with pytest.raises(ValueError, match=re.escape("No valid non-missing ratings found in the table.")):
+        alpha(table, coder_col="coder", unit_col="unit", value_col="value", all_reliability_data=ref)
+
+
+def test_needs_object_int_arithmetic_and_large_int_ratio_metric() -> None:
+    needs_obj = krippendorff.krippendorff._needs_object_int_arithmetic
+
+    # Small int64 values use fast C path; float arrays use fast path
+    small = np.array([1, 2, 3], dtype=np.int64)
+    assert not needs_obj(small, small, np.dtype(np.float64))
+    assert not needs_obj(np.array([1.0, 2.0]), np.array([1.0, 2.0]), np.dtype(np.float64))
+
+    # Non-inexact calc_dtype (e.g. object or int64) falls back to exact object arithmetic
+    assert needs_obj(small, small, np.dtype(object))
+    assert needs_obj(small, small, np.dtype(np.int64))
+
+    # Large int64/uint64 values (>= 2**53 or <= -2**53) use exact object arithmetic
+    large_pos = np.array([2**60, 2**60 + 1, 2**60 + 2], dtype=np.int64)
+    large_neg = np.array([-(2**60), -(2**60) - 1], dtype=np.int64)
+    assert needs_obj(large_pos, large_pos, np.dtype(np.float64))
+    assert needs_obj(large_neg, large_neg, np.dtype(np.float64))
+
+    # Verify exact ratio and interval metrics on large int64 ratings where float64 would collapse values
+    ratings_large = np.array([[2**60, 2**60 + 1, 2**60 + 2], [2**60, 2**60 + 2, 2**60 + 1]], dtype=np.int64)
+    assert np.isclose(alpha(ratings_large, level_of_measurement="interval"), 7.0 / 12.0)
+    assert np.isclose(alpha(ratings_large, level_of_measurement="ratio"), 7.0 / 12.0)
