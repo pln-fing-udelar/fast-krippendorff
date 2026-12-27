@@ -1,4 +1,5 @@
-from typing import Literal
+from fractions import Fraction
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -808,3 +809,336 @@ def test_package_exports() -> None:
     assert hasattr(krippendorff, "BootstrapResult")
     assert "bootstrap_ci" in krippendorff.__all__
     assert "BootstrapResult" in krippendorff.__all__
+
+
+def _exact_alpha_fraction(
+    counts: np.ndarray,
+    d_frac: list[list[Fraction]] | None = None,
+    *,
+    ordinal: bool = False,
+    de_fixed_frac: Fraction | None = None,
+) -> Fraction | None:
+    """Exact rational oracle for Krippendorff's alpha."""
+    n_u, v = counts.shape
+    pairable = counts.sum(axis=1)
+    o = [[Fraction(0) for _ in range(v)] for _ in range(v)]
+    nv = [Fraction(0) for _ in range(v)]
+    for u in range(n_u):
+        m = int(pairable[u])
+        if m < 2:
+            continue
+        for c in range(v):
+            nv[c] += int(counts[u, c])
+            for k in range(v):
+                o[c][k] += Fraction(int(counts[u, c]) * (int(counts[u, k]) - (1 if c == k else 0)), m - 1)
+    total_n = sum(nv, Fraction(0))
+    if total_n <= 1:
+        return None
+    if ordinal:
+        d_mat = [[Fraction(0) for _ in range(v)] for _ in range(v)]
+        for i in range(v):
+            for j in range(v):
+                lo, hi = min(i, j), max(i, j)
+                s = sum(nv[lo : hi + 1], Fraction(0)) - (nv[i] + nv[j]) / 2
+                d_mat[i][j] = s * s
+    else:
+        assert d_frac is not None
+        d_mat = d_frac
+    do = sum((o[c][k] * d_mat[c][k] for c in range(v) for k in range(v)), Fraction(0)) / total_n
+    if de_fixed_frac is not None:
+        de = de_fixed_frac
+    else:
+        de = sum(
+            (nv[c] * (nv[k] - (1 if c == k else 0)) * d_mat[c][k] for c in range(v) for k in range(v)), Fraction(0)
+        ) / (total_n * (total_n - 1))
+    return None if de == 0 else Fraction(1) - do / de
+
+
+def _exact_distance_matrix(
+    level: Literal["nominal", "ordinal", "interval", "ratio"],
+    dom: list[Any],
+    nv_ref: list[Fraction] | None = None,
+) -> list[list[Fraction]] | None:
+    """Build exact rational distance matrix for non-ordinal or fixed-reference ordinal metrics."""
+    v = len(dom)
+    if level == "nominal":
+        return [[Fraction(0 if dom[i] == dom[j] else 1) for j in range(v)] for i in range(v)]
+    if level == "interval":
+        return [[(Fraction(str(dom[i])) - Fraction(str(dom[j]))) ** 2 for j in range(v)] for i in range(v)]
+    if level == "ratio":
+        return [
+            [
+                Fraction(Fraction(str(dom[i])) - Fraction(str(dom[j])), Fraction(str(dom[i])) + Fraction(str(dom[j])))
+                ** 2
+                for j in range(v)
+            ]
+            for i in range(v)
+        ]
+    if nv_ref is None:
+        return None
+    d_mat = [[Fraction(0) for _ in range(v)] for _ in range(v)]
+    for i in range(v):
+        for j in range(v):
+            lo, hi = min(i, j), max(i, j)
+            s = sum(nv_ref[lo : hi + 1], Fraction(0)) - (nv_ref[i] + nv_ref[j]) / 2
+            d_mat[i][j] = s * s
+    return d_mat
+
+
+def _exact_bca_oracle(
+    counts: np.ndarray,
+    level: Literal["nominal", "ordinal", "interval", "ratio"],
+    seed: int,
+    n_resamples: int,
+    domain: list[Any] | None = None,
+    all_vc: np.ndarray | None = None,
+) -> tuple[int, int, tuple[float, float]]:
+    """Compute exact (n_below, n_eq, bca_ci) using Fraction arithmetic."""
+    from krippendorff.krippendorff import _norm_cdf, _norm_ppf
+
+    n_u, v = counts.shape
+    dom = list(range(v)) if domain is None else domain
+    nv_all = [Fraction(int(all_vc[all_vc.sum(axis=1) >= 2, c].sum())) for c in range(v)] if all_vc is not None else None
+    d_frac = _exact_distance_matrix(level, dom, nv_ref=nv_all)
+    ordinal = d_frac is None
+
+    de_fixed_frac: Fraction | None = None
+    if nv_all is not None:
+        assert d_frac is not None
+        n_all = sum(nv_all, Fraction(0))
+        de_fixed_frac = sum(
+            (nv_all[c] * (nv_all[k] - (1 if c == k else 0)) * d_frac[c][k] for c in range(v) for k in range(v)),
+            Fraction(0),
+        ) / (n_all * (n_all - 1))
+
+    obs_ex = _exact_alpha_fraction(counts, d_frac=d_frac, ordinal=ordinal, de_fixed_frac=de_fixed_frac)
+    assert obs_ex is not None
+
+    rng = np.random.default_rng(seed)
+    w_batch = rng.multinomial(n_u, [1.0 / n_u] * n_u, size=n_resamples)
+    valid_vals: list[float] = []
+    n_below = 0
+    n_eq = 0
+    for w in w_batch:
+        a_star = _exact_alpha_fraction(
+            np.repeat(counts, w, axis=0), d_frac=d_frac, ordinal=ordinal, de_fixed_frac=de_fixed_frac
+        )
+        if a_star is not None:
+            valid_vals.append(float(a_star))
+            if a_star < obs_ex:
+                n_below += 1
+            elif a_star == obs_ex:
+                n_eq += 1
+
+    jack_vals = []
+    for u in range(n_u):
+        a_j = _exact_alpha_fraction(
+            np.delete(counts, u, axis=0), d_frac=d_frac, ordinal=ordinal, de_fixed_frac=de_fixed_frac
+        )
+        assert a_j is not None
+        jack_vals.append(float(a_j))
+    jack_arr = np.array(jack_vals, dtype=np.float64)
+    diff_j = float(np.mean(jack_arr)) - jack_arr
+    denom_a = 6.0 * (float(np.sum(diff_j**2)) ** 1.5)
+    acc = float(np.sum(diff_j**3) / denom_a) if denom_a > 0.0 else 0.0
+
+    n_boot = len(valid_vals)
+    prop = min(max(n_below / n_boot, 1.0 / (2.0 * n_boot)), 1.0 - 1.0 / (2.0 * n_boot))
+    z0 = _norm_ppf(prop)
+    z_low = _norm_ppf(0.025)
+    z_high = -z_low
+    p_low = _norm_cdf(z0 + (z0 + z_low) / (1.0 - acc * (z0 + z_low)))
+    p_high = _norm_cdf(z0 + (z0 + z_high) / (1.0 - acc * (z0 + z_high)))
+    ci = (float(np.percentile(valid_vals, 100.0 * p_low)), float(np.percentile(valid_vals, 100.0 * p_high)))
+    return n_below, n_eq, ci
+
+
+def test_bootstrap_ci_bca_ties_generalized_fraction_oracle() -> None:
+    """Verify exact BCa tie ranking and resample/q_value consistency across metrics, missing data, and references."""
+    counts_m3 = np.array(
+        [[3, 0, 0], [0, 3, 0], [0, 0, 3], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1], [2, 1, 0]], dtype=np.int_
+    )
+    counts_m4 = np.array([[1, 3, 0], [0, 3, 1], [2, 2, 0], [2, 2, 0], [3, 0, 1], [2, 2, 0]], dtype=np.int_)
+    counts_unequal = np.array([[1, 2, 0], [0, 3, 1], [2, 2, 0], [2, 0, 0], [3, 0, 1], [1, 1, 0]], dtype=np.int_)
+    counts_miss = np.array(
+        [[0, 0, 2], [0, 0, 2], [2, 0, 0], [0, 2, 0], [1, 1, 0], [1, 1, 0], [1, 1, 0], [1, 1, 0], [1, 0, 0]],
+        dtype=np.int_,
+    )
+
+    cases: list[
+        tuple[
+            np.ndarray,
+            Literal["nominal", "ordinal", "interval", "ratio"],
+            int,
+            int,
+            list[Any] | None,
+            np.ndarray | None,
+        ]
+    ] = [
+        (counts_miss, "nominal", 42, 500, None, None),
+        (counts_unequal, "nominal", 11, 500, None, None),
+        (counts_m3, "interval", 7, 500, None, None),
+        (counts_m3, "interval", 7, 500, [0.0, 0.5, 1.0], None),
+        (counts_m4, "interval", 11, 500, None, None),
+        (counts_unequal, "interval", 11, 500, None, None),
+        (counts_m4, "ordinal", 11, 500, None, None),
+        (counts_unequal, "ordinal", 11, 500, None, None),
+        (counts_m3, "ratio", 7, 500, [1, 2, 3], None),
+        (counts_m4, "nominal", 11, 500, None, counts_m4),
+        (counts_m4, "ordinal", 11, 500, None, counts_m4),
+        (counts_m4, "nominal", 11, 500, ["A", "A", "B"], None),
+    ]
+
+    for counts, level, seed, n_resamples, domain, all_vc in cases:
+        n_below_ex, n_eq_ex, ci_ex = _exact_bca_oracle(counts, level, seed, n_resamples, domain=domain, all_vc=all_vc)
+        assert n_eq_ex > 0
+        res = bootstrap_ci(
+            value_counts=counts,
+            value_domain=domain,
+            level_of_measurement=level,
+            method="bca",
+            random_state=seed,
+            n_resamples=n_resamples,
+            all_value_counts=all_vc,
+            alternative_threshold=float(
+                alpha(value_counts=counts, value_domain=domain, level_of_measurement=level, all_value_counts=all_vc)
+            ),
+            return_distribution=True,
+        )
+        assert res.resamples is not None
+        valid = res.resamples[np.isfinite(res.resamples)]
+        assert int(np.sum(valid < res.alpha)) == n_below_ex
+        assert int(np.sum(valid == res.alpha)) == n_eq_ex
+        assert res.q_value == pytest.approx(n_below_ex / len(valid))
+        np.testing.assert_allclose(res.confidence_interval, ci_ex, rtol=1e-12, atol=1e-12)
+
+    # Also verify nominal permutation invariance for unequal coders and missing data
+    for counts in (counts_unequal, counts_miss):
+        ci_0 = bootstrap_ci(
+            value_counts=counts, level_of_measurement="nominal", method="bca", random_state=11
+        ).confidence_interval
+        ci_1 = bootstrap_ci(
+            value_counts=counts[:, [0, 2, 1]], level_of_measurement="nominal", method="bca", random_state=11
+        ).confidence_interval
+        np.testing.assert_allclose(ci_0, ci_1, rtol=1e-12, atol=1e-12)
+
+
+def test_bootstrap_ci_bca_fixed_reference_float32_and_ratio() -> None:
+    """Verify BCa with fixed reference works across float32 rank promotion and non-integer ratio distances."""
+    counts_m4 = np.array([[1, 3, 0], [0, 3, 1], [2, 2, 0], [2, 2, 0], [3, 0, 1], [2, 2, 0]], dtype=np.int_)
+    _, _, ci_ex = _exact_bca_oracle(counts_m4, "nominal", 11, 500, all_vc=counts_m4)
+    res_f32 = bootstrap_ci(
+        value_counts=counts_m4,
+        level_of_measurement="nominal",
+        method="bca",
+        dtype=np.float32,
+        random_state=11,
+        n_resamples=500,
+        all_value_counts=counts_m4,
+    )
+    np.testing.assert_allclose(res_f32.confidence_interval, ci_ex, rtol=1e-6, atol=1e-6)
+
+    # Fixed-reference ratio exercises non-exact fallback with de_fixed
+    res_ratio = bootstrap_ci(
+        value_counts=counts_m4,
+        value_domain=[1, 2, 3],
+        level_of_measurement="ratio",
+        method="bca",
+        random_state=11,
+        n_resamples=200,
+        all_value_counts=counts_m4,
+    )
+    assert res_ratio.ci_low < res_ratio.ci_high
+
+
+def test_bootstrap_ci_bca_exact_refine_float64_collision() -> None:
+    """Verify exact integer cross-multiplication resolves distinct rational ratios that collide in float64."""
+    # For M = 30_000_000 and 3 units, max_n**2 = 8.1e15 <= 2**53, while w=[2,0,1] and w=[2,1,0]
+    # produce ratios differing from obs_ratio by ~5e-31 (colliding in float64).
+    counts = np.array([[15_000_000, 15_000_000], [15_000_001, 14_999_999], [15_000_001, 14_999_999]], dtype=np.int64)
+    n_below_ex, _, ci_ex = _exact_bca_oracle(counts, "nominal", 7, 100)
+    res = bootstrap_ci(
+        value_counts=counts, level_of_measurement="nominal", method="bca", random_state=7, n_resamples=100
+    )
+    assert n_below_ex > 0
+    np.testing.assert_allclose(res.confidence_interval, ci_ex, rtol=1e-12, atol=1e-12)
+
+
+def test_bootstrap_ci_bca_exact_spec_guards_and_fallbacks() -> None:
+    """Verify large-integer, large-LCM, large-distance, negative-distance, and float16 fallbacks."""
+    from krippendorff.krippendorff import _bounded_lcm, _prepare_exact_bootstrap_spec
+
+    # 1. _bounded_lcm exceeding limit
+    assert _bounded_lcm(np.arange(1, 50), 1 << 53) is None
+
+    # 2. Large integer range guard (equal coders with n_ratings**2 > 2**53) falls back cleanly
+    counts_huge = np.array(
+        [[100_000_000, 100_000_000], [150_000_000, 50_000_000], [50_000_000, 150_000_000]], dtype=np.int64
+    )
+    d_nom = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float64)
+    assert (
+        _prepare_exact_bootstrap_spec(
+            counts_huge, counts_huge.sum(axis=1), np.ones(3, dtype=bool), d_nom, False, np.dtype(np.float64)
+        )
+        is None
+    )
+    res_huge = bootstrap_ci(
+        value_counts=counts_huge, level_of_measurement="nominal", method="bca", random_state=42, n_resamples=50
+    )
+    assert np.isfinite(res_huge.ci_low) and np.isfinite(res_huge.ci_high)
+
+    # 3. Distance guards: negative distance, d.max() > max_exact, and d_scale == 4 overflowing max_exact
+    small_c = np.array([[1, 1], [2, 0], [0, 2]], dtype=np.int64)
+    p = small_c.sum(axis=1)
+    v_mask = np.ones(3, dtype=bool)
+    f64 = np.dtype(np.float64)
+    assert _prepare_exact_bootstrap_spec(small_c, p, v_mask, np.array([[0.0, -1.0], [-1.0, 0.0]]), False, f64) is None
+    assert (
+        _prepare_exact_bootstrap_spec(small_c, p, v_mask, np.array([[0.0, 2.0**54], [2.0**54, 0.0]]), False, f64)
+        is None
+    )
+    assert (
+        _prepare_exact_bootstrap_spec(small_c, p, v_mask, np.array([[0.0, 0.25], [2.0**52, 0.0]]), False, f64) is None
+    )
+
+    # 4. Large LCM guard inside _prepare_exact_bootstrap_spec
+    many_m_counts = np.array([[m, m] for m in range(1, 35)], dtype=np.int64)
+    assert (
+        _prepare_exact_bootstrap_spec(
+            many_m_counts, many_m_counts.sum(axis=1), np.ones(len(many_m_counts), dtype=bool), d_nom, False, f64
+        )
+        is None
+    )
+
+    # 5. max_ratio_num > max_exact while max_denom_e <= max_exact (large LCM * unequal coders)
+    unequal_big = np.array(
+        [[100, 100], [100, 101], [100, 102], [100, 104], [100, 106], [100, 108], [100, 110]], dtype=np.int64
+    )
+    assert (
+        _prepare_exact_bootstrap_spec(
+            unequal_big, unequal_big.sum(axis=1), np.ones(len(unequal_big), dtype=bool), d_nom, False, f64
+        )
+        is None
+    )
+
+    # 6. Float16 overflow fallback in _eval_marginal_dep_resample (e_num > 65504)
+    def custom_md_metric(
+        v1: np.ndarray,
+        v2: np.ndarray,
+        i1: np.ndarray,
+        i2: np.ndarray,
+        n_v: np.ndarray,
+        dtype: Any = np.float64,
+    ) -> np.ndarray:
+        return (v1 != v2).astype(dtype)
+
+    counts_md_f16 = np.array([[50, 50], [60, 40], [40, 60], [55, 45]], dtype=np.int_)
+    res_md_f16 = bootstrap_ci(
+        value_counts=counts_md_f16,
+        level_of_measurement=custom_md_metric,
+        method="bca",
+        dtype=np.float16,
+        random_state=42,
+        n_resamples=30,
+    )
+    assert np.isfinite(res_md_f16.ci_low) and np.isfinite(res_md_f16.ci_high)
