@@ -1653,7 +1653,7 @@ def _is_metric_marginal_dependent(metric_spec: LevelOfMeasurement) -> bool:
 
 def _compute_bca_interval(
     valid_alphas: npt.NDArray[np.floating],
-    observed_alpha: float | np.floating,
+    n_below: int,
     confidence_level: float,
     num_u: npt.NDArray | None,
     den_u: npt.NDArray,
@@ -1679,8 +1679,8 @@ def _compute_bca_interval(
         )
         return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
 
-    prop = float(np.mean(valid_alphas < observed_alpha))
     n_boot = len(valid_alphas)
+    prop = n_below / n_boot
     prop = min(max(prop, 1.0 / (2.0 * n_boot)), 1.0 - 1.0 / (2.0 * n_boot))
     z0 = _norm_ppf(prop)
 
@@ -1971,6 +1971,28 @@ def bootstrap_ci(  # noqa: C901
 
     diag_idx = np.arange(v_domain_len) if is_marginal_dep else None
 
+    # With m ratings per unit and N ratings in total, nominal alpha is
+    # 1 - (N - 1) / (m - 1) * (within-unit disagreements / all disagreements).
+    # Rank the ratio directly for BCa to avoid splitting ties by rounding alpha in two different ways.
+    # Check the distance matrix for distinct categories without assuming the labels can be sorted.
+    nominal_rank = None
+    if (
+        method == "bca"
+        and level_of_measurement == "nominal"
+        and not has_ref
+        and np.all(pairable == pairable[0])
+        and d is not None
+        and not np.any(np.diag(d))
+        and np.count_nonzero(d) == v_domain_len * (v_domain_len - 1)
+    ):
+        rank_counts = counts.astype(np.result_type(dtype_dt, np.float64), copy=False)
+        disagreements = np.sum(rank_counts * (pairable[0] - rank_counts), axis=1)
+        totals = rank_counts.sum(axis=0)
+        n_ratings = totals.sum()
+        ratio = disagreements.sum() / np.sum(totals * (n_ratings - totals))
+        nominal_rank = rank_counts, disagreements, n_ratings, ratio
+
+    n_below = 0
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
@@ -2019,6 +2041,7 @@ def bootstrap_ci(  # noqa: C901
             safe_n = np.maximum(n_star, 2)
             do_star = np.where(valid_n, num_star / safe_n, np.nan)
 
+            nv_star = None
             if de_fixed is not None:
                 de_star = np.full(b_count, de_fixed, dtype=dtype_dt)
             else:
@@ -2032,6 +2055,18 @@ def bootstrap_ci(  # noqa: C901
             valid_mask = valid_n & (de_star > 0.0)
             safe_de_min = dtype_dt.type(np.finfo(dtype_dt).tiny)
             alpha_star[start:end] = np.where(valid_mask, 1.0 - do_star / np.maximum(de_star, safe_de_min), np.nan)
+
+            if nominal_rank is not None:
+                assert nv_star is not None
+                rank_counts, disagreements, n_ratings, ratio = nominal_rank
+                rank_weights, margins = w_batch_fl, nv_star
+                if rank_counts.dtype != dtype_dt:
+                    rank_weights = w_batch.astype(rank_counts.dtype, copy=False)
+                    margins = rank_weights @ rank_counts
+                denom = np.sum(margins * (n_ratings - margins), axis=1)
+                numer = rank_weights @ disagreements
+                ratios = np.divide(numer, denom, out=np.zeros_like(denom), where=denom > 0)
+                n_below += int(np.count_nonzero(np.isfinite(alpha_star[start:end]) & (ratios > ratio)))
 
     finite_mask = np.isfinite(alpha_star)
     valid_alphas = alpha_star[finite_mask]
@@ -2066,9 +2101,11 @@ def bootstrap_ci(  # noqa: C901
         ci_low = float(observed_alpha - z * se)
         ci_high = float(observed_alpha + z * se)
     elif method == "bca":
+        if nominal_rank is None:
+            n_below = int(np.count_nonzero(valid_alphas < observed_alpha))
         ci_low, ci_high = _compute_bca_interval(
             valid_alphas=valid_alphas,
-            observed_alpha=observed_alpha,
+            n_below=n_below,
             confidence_level=confidence_level,
             num_u=num_u,
             den_u=den_u,

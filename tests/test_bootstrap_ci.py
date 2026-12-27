@@ -160,6 +160,53 @@ def test_bootstrap_ci_methods(
         assert not np.isclose(low, res_pct.ci_low)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_bootstrap_ci_bca_ties(dtype: type[np.float32] | type[np.float64]) -> None:
+    data = [[2, 2, 0, 1, 1, 0, 0, 0], [2, 2, 0, 1, 0, 1, 1, 1]]
+    # Of the 2000 draws, 1052 are below the observed 2/7 and 241 equal it.
+    # Reordering the nominal domain must not move these ties below the estimate.
+    for domain in ([0, 1, 2], [0, 2, 1]):
+        result = bootstrap_ci(
+            data, value_domain=domain, level_of_measurement="nominal", method="bca", random_state=42, dtype=dtype
+        )
+        np.testing.assert_allclose(result.confidence_interval, (-0.5, 64 / 79), rtol=1e-6)
+
+
+def test_bootstrap_ci_bca_ties_with_four_raters() -> None:
+    # Dividing each unit's disagreements by three can split the 145 ties at 3/164.
+    counts = [[1, 3, 0], [0, 3, 1], [2, 2, 0], [2, 2, 0], [3, 0, 1], [2, 2, 0]]
+    for order in ([0, 1, 2], [0, 2, 1]):
+        result = bootstrap_ci(
+            value_counts=np.array(counts)[:, order], level_of_measurement="nominal", method="bca", random_state=11
+        )
+        np.testing.assert_allclose(result.confidence_interval, (-70 / 459, 41 / 179))
+
+
+@pytest.mark.parametrize("domain", (["A", "B", "C"], ["A", "C", "B"]))
+def test_bootstrap_ci_bca_three_coder_fractional_oracle(domain: list[str]) -> None:
+    # Three annotators label eight nominal units.  The exact Fraction oracle
+    # gives alpha=30/191 and this BCa interval for seed 7 and 500 draws.
+    data = [
+        ["A", "B", "C", "A", "A", "B", "C", "A"],
+        ["A", "B", "C", "B", "C", "A", "B", "A"],
+        ["A", "B", "C", "C", "B", "C", "A", "B"],
+    ]
+    result = bootstrap_ci(
+        data,
+        value_domain=domain,
+        level_of_measurement="nominal",
+        method="bca",
+        random_state=7,
+        n_resamples=500,
+    )
+    np.testing.assert_allclose(
+        result.confidence_interval,
+        (-0.21179094394574627, 0.7245508982035929),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
 def test_bootstrap_ci_confidence_level_widths(nominal_data: list[list[float]]) -> None:
     res_90 = bootstrap_ci(nominal_data, confidence_level=0.90, random_state=42)
     res_95 = bootstrap_ci(nominal_data, confidence_level=0.95, random_state=42)
