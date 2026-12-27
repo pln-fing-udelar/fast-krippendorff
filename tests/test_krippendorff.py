@@ -282,3 +282,26 @@ def test_coincidences_diagonal_numerical_stability() -> None:
     assert coincidences.dtype == np.float16
     assert np.isclose(coincidences[0, 0], 1.0)
     assert np.isclose(coincidences[1, 1], 0.0)
+
+
+def test_alpha_domain_order_invariance_and_float16_fallbacks() -> None:
+    """Ensure alpha is invariant to nominal domain ordering and safely handles float16 overflow fallbacks."""
+    data_m2 = [[2, 2, 0, 1, 1, 0, 0, 0], [2, 2, 0, 1, 0, 1, 1, 1]]
+    a1 = alpha(data_m2, value_domain=[0, 1, 2], level_of_measurement="nominal")
+    a2 = alpha(data_m2, value_domain=[0, 2, 1], level_of_measurement="nominal")
+    assert a1 == a2
+
+    counts_m4 = np.array([[1, 3, 0], [0, 3, 1], [2, 2, 0], [2, 2, 0], [3, 0, 1], [2, 2, 0]], dtype=np.int_)
+    b1 = alpha(value_counts=counts_m4, level_of_measurement="nominal")
+    b2 = alpha(value_counts=counts_m4[:, [0, 2, 1]], level_of_measurement="nominal")
+    assert b1 == b2
+
+    # Float16 fallback when n_e * (n_e - 1) overflows float16 (de_denom > 65504)
+    vc_de_overflow = np.array([[100, 100], [100, 100]], dtype=np.int_)
+    res_de_f16 = alpha(value_counts=vc_de_overflow, level_of_measurement="nominal", dtype=np.float16)
+    assert np.isfinite(res_de_f16)
+
+    # Float16 fallback when de_denom is finite but e_num * scale_l overflows float16
+    vc_ratio_overflow = np.array([[3, 2]] * 40, dtype=np.int_)
+    res_ratio_f16 = alpha(value_counts=vc_ratio_overflow, level_of_measurement="nominal", dtype=np.float16)
+    assert np.isfinite(res_ratio_f16)

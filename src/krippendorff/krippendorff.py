@@ -851,6 +851,21 @@ _bipolar_metric = bipolar_metric()
 polar_metric = bipolar_metric
 
 
+def _max_exact_int(dtype: np.dtype) -> int:
+    """Return the largest integer up to which all non-negative integers are exact in dtype."""
+    return min(1 << (int(np.finfo(dtype).nmant) + 1), 1 << 62)
+
+
+def _bounded_lcm(values: npt.NDArray[np.integer], limit: int) -> int | None:
+    """Return the least common multiple of positive integers in values if <= limit, else None."""
+    lcm_val = 1
+    for v in np.unique(values):
+        lcm_val = math.lcm(lcm_val, int(v))
+        if lcm_val > limit:
+            return None
+    return lcm_val
+
+
 def _coincidences(
     value_counts: npt.NDArray[np.int_],
     dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
@@ -878,6 +893,27 @@ def _coincidences(
     diagonal = np.sum((value_counts_float - 1) * weights, axis=0, dtype=dtype)
     np.fill_diagonal(coincidences, diagonal)
     return coincidences
+
+
+def _scaled_coincidences(
+    value_counts: npt.NDArray[np.int_],
+    dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+) -> tuple[npt.NDArray[MetricResultScalarType], int]:
+    """Compute coincidence matrix scaled by a common integer factor L when exact in dtype."""
+    pairable = value_counts.sum(axis=1)
+    valid = pairable >= 2
+    max_exact = _max_exact_int(dtype)
+    total_pairable = int(pairable[valid].sum())
+    scale_l = _bounded_lcm(pairable[valid] - 1, max_exact)
+    if scale_l is not None and scale_l * total_pairable <= max_exact:
+        scale = np.where(valid, scale_l // np.maximum(pairable - 1, 1), 0).astype(dtype, copy=False)
+        vc_float = value_counts.astype(dtype, copy=False)
+        vc_scaled = vc_float * scale[:, np.newaxis]
+        coincidences = np.dot(vc_float.T, vc_scaled)
+        diagonal = np.sum((vc_float - 1) * vc_scaled, axis=0, dtype=dtype)
+        np.fill_diagonal(coincidences, diagonal)
+        return coincidences, scale_l
+    return _coincidences(value_counts, dtype=dtype), 1
 
 
 def _random_coincidences(
@@ -1690,21 +1726,22 @@ def _compute_expected_coincidences(  # noqa: C901
     all_rel_arr: npt.NDArray | None,
     all_value_counts: Any,
     random_coincidences: Any,
-) -> tuple[npt.NDArray, npt.NDArray, bool]:
-    """Compute expected coincidence matrix e, marginal counts for distances dist_n_v, and reference flag."""
+) -> tuple[npt.NDArray | None, npt.NDArray, bool]:
+    """Compute optional precomputed coincidence matrix e, marginal counts dist_n_v, and reference flag."""
     if all_rel_arr is not None:
         all_computed_domain = _domain_from_reliability_data(all_rel_arr)
         if not np.isin(all_computed_domain, value_domain).all():
             raise ValueError("The reference reliability data contains out-of-domain values.")
         all_counts = _reliability_data_to_value_counts(all_rel_arr, value_domain)
-        if (all_counts.sum(axis=-1) <= 1).all():
+        all_pairable = all_counts.sum(axis=-1)
+        if (all_pairable <= 1).all():
             raise ValueError(
                 "There has to be at least one unit in all_reliability_data with values assigned by at least two coders."
             )
-        all_o = _coincidences(all_counts, dtype=dtype)
-        all_n_v = all_o.sum(axis=0)
-        e = _random_coincidences(all_n_v, dtype=dtype)
-        return e, all_n_v, True
+        all_n_v = (
+            all_counts[all_pairable >= 2].sum(axis=0, dtype=np.result_type(dtype, np.float64)).astype(dtype, copy=False)
+        )
+        return None, all_n_v, True
     elif all_value_counts is not None:
         all_counts = _to_numpy_array(all_value_counts)
         if all_counts.dtype == object:
@@ -1723,14 +1760,15 @@ def _compute_expected_coincidences(  # noqa: C901
         ):
             raise ValueError("The all_value_counts must contain finite, non-negative integer counts.")
         all_counts = all_counts.astype(np.int_, copy=False)
-        if (all_counts.sum(axis=-1) <= 1).all():
+        all_pairable = all_counts.sum(axis=-1)
+        if (all_pairable <= 1).all():
             raise ValueError(
                 "There has to be at least one unit in all_value_counts with values assigned by at least two coders."
             )
-        all_o = _coincidences(all_counts, dtype=dtype)
-        all_n_v = all_o.sum(axis=0)
-        e = _random_coincidences(all_n_v, dtype=dtype)
-        return e, all_n_v, True
+        all_n_v = (
+            all_counts[all_pairable >= 2].sum(axis=0, dtype=np.result_type(dtype, np.float64)).astype(dtype, copy=False)
+        )
+        return None, all_n_v, True
     elif random_coincidences is not None:
         e = _to_numpy_array(random_coincidences, dtype=dtype)
         if e.shape != (len(value_domain), len(value_domain)):
@@ -1743,8 +1781,7 @@ def _compute_expected_coincidences(  # noqa: C901
             raise ValueError("The random_coincidences matrix must be symmetric.")
         return e, e.sum(axis=0), True
     else:
-        e = _random_coincidences(n_v, dtype=dtype)
-        return e, n_v, False
+        return None, n_v, False
 
 
 @overload
@@ -2004,10 +2041,11 @@ def alpha(
 
     distance_metric = _distance_metric(level_of_measurement)
 
-    o = _coincidences(value_counts, dtype=dtype)
-    n_v = o.sum(axis=0)
+    o_scaled, scale_l = _scaled_coincidences(value_counts, dtype=dtype)
+    pairable = value_counts.sum(axis=1)
+    n_v = value_counts[pairable >= 2].sum(axis=0, dtype=np.result_type(dtype, np.float64)).astype(dtype, copy=False)
 
-    e, dist_n_v, _ = _compute_expected_coincidences(
+    e, dist_n_v, has_ref = _compute_expected_coincidences(
         value_domain=value_domain,
         n_v=n_v,
         dtype=dtype,
@@ -2018,11 +2056,38 @@ def alpha(
 
     d = _distances(value_domain, distance_metric, dist_n_v, dtype=dtype)
 
-    do = (o * d).sum() / o.sum()
-    de = (e * d).sum() / e.sum()
+    o_num = (o_scaled * d).sum()
+    n_o = n_v.sum()
+    do = o_num / (n_o * dtype.type(scale_l))
+
+    e_num: Any = None
+    n_e = dist_n_v.sum()
+    if e is not None:
+        de = (e * d).sum() / e.sum()
+    else:
+        with np.errstate(over="ignore"):
+            e_unscaled = np.outer(dist_n_v, dist_n_v) - np.diagflat(dist_n_v)
+            cand_e_num = (e_unscaled * d).sum()
+            de_denom = n_e * (n_e - 1)
+        if np.isfinite(cand_e_num) and np.isfinite(de_denom):
+            e_num = cand_e_num
+            de = e_num / de_denom
+        else:
+            e = _random_coincidences(dist_n_v, dtype=dtype)
+            de = (e * d).sum() / e.sum()
+
     if de == 0:
         raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
-    alpha_val = 1 - do / de
+
+    alpha_val: Any = None
+    if not has_ref and e_num is not None:
+        with np.errstate(over="ignore"):
+            ratio_num = o_num * (n_e - 1)
+            ratio_den = e_num * dtype.type(scale_l)
+        if np.isfinite(ratio_num) and np.isfinite(ratio_den):
+            alpha_val = dtype.type(1) - ratio_num / ratio_den
+    if alpha_val is None:
+        alpha_val = dtype.type(1) - do / de
     if return_components:
         return AlphaResult(alpha=alpha_val, d_o=do, d_e=de)
     return alpha_val
@@ -2197,7 +2262,7 @@ def _is_metric_marginal_dependent(metric_spec: LevelOfMeasurement) -> bool:
 
 def _compute_bca_interval(
     valid_alphas: npt.NDArray[np.floating],
-    observed_alpha: float | np.floating,
+    n_below: int,
     confidence_level: float,
     num_u: npt.NDArray | None,
     den_u: npt.NDArray,
@@ -2223,8 +2288,8 @@ def _compute_bca_interval(
         )
         return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
 
-    prop = float(np.mean(valid_alphas < observed_alpha))
     n_boot = len(valid_alphas)
+    prop = n_below / n_boot
     prop = min(max(prop, 1.0 / (2.0 * n_boot)), 1.0 - 1.0 / (2.0 * n_boot))
     z0 = _norm_ppf(prop)
 
@@ -2325,6 +2390,279 @@ def _compute_bca_interval(
         return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
 
     return float(np.percentile(valid_alphas, 100.0 * p_low)), float(np.percentile(valid_alphas, 100.0 * p_high))
+
+
+class _ExactBootstrapSpec(NamedTuple):
+    """Precomputed exact integer-scaled terms for tie-safe bootstrap ratios."""
+
+    dtype: np.dtype
+    scale_l: int
+    d_scale: int
+    constant_n: bool
+    num_u_scaled: npt.NDArray
+    nv_matrix: npt.NDArray
+    den_u: npt.NDArray
+    d_int: npt.NDArray
+    diag_d_int: npt.NDArray
+    obs_numer_int: int
+    obs_denom_int: int
+    obs_ratio: Any
+    exact_refine: bool
+    alpha_exact: bool
+
+
+def _prepare_exact_bootstrap_spec(  # noqa: C901
+    counts: npt.NDArray[np.int_],
+    pairable: npt.NDArray[np.int_],
+    valid_units: npt.NDArray[np.bool_],
+    d: npt.NDArray,
+    has_ref: bool,
+    dtype: np.dtype,
+) -> _ExactBootstrapSpec | None:
+    """Build exact integer-scaled bootstrap terms if worst-case resamples stay exact in dtype."""
+    if not (np.all(np.isfinite(d)) and np.all(d >= 0)):
+        return None
+    max_exact = _max_exact_int(dtype)
+    if np.max(d) > dtype.type(max_exact):
+        return None
+    if np.all(d == np.floor(d)):
+        d_scale = 1
+        d_int = d
+    else:
+        d_quad = d * dtype.type(4.0)
+        if np.all(d_quad == np.floor(d_quad)):
+            d_scale = 4
+            d_int = d_quad
+        else:
+            return None
+
+    max_d = int(np.max(d_int))
+    if max_d > max_exact:
+        return None
+    scale_l = _bounded_lcm(pairable[valid_units] - 1, max_exact)
+    if scale_l is None:
+        return None
+
+    n_units = counts.shape[0]
+    max_m = int(np.max(pairable[valid_units]))
+    max_n = n_units * max_m
+    max_denom_e = max_n * max_n * max_d
+    if max_n > max_exact or max_m * max_m * max_d > max_exact or (not has_ref and max_denom_e > max_exact):
+        return None
+
+    c_fl = counts.astype(dtype, copy=False)
+    diag_d_int = np.diag(d_int)
+    num_u_raw = np.sum(c_fl * (c_fl @ d_int.T), axis=1) - np.sum(c_fl * diag_d_int, axis=1)
+    valid_idx = np.flatnonzero(valid_units)
+    scale_arr_int = np.zeros(n_units, dtype=np.int64)
+    scale_arr_int[valid_idx] = scale_l // (pairable[valid_idx] - 1)
+    max_num_u_l = max(int(num_u_raw[u]) * int(scale_arr_int[u]) for u in valid_idx)
+    max_num_l = n_units * max_num_u_l
+
+    constant_n = bool(np.all(pairable == pairable[0]))
+    if has_ref:
+        max_ratio_num = max_num_l
+        max_ratio_den = max_n
+    elif constant_n:
+        max_ratio_num = max_num_l
+        max_ratio_den = max_denom_e
+    else:
+        max_ratio_num = max_num_l * (max_n - 1)
+        max_ratio_den = max_denom_e
+
+    if max_ratio_num > max_exact or max_ratio_den > max_exact:
+        return None
+
+    num_u_scaled = num_u_raw * scale_arr_int.astype(dtype, copy=False)
+    den_u = np.where(valid_units, pairable, 0).astype(dtype, copy=False)
+    nv_matrix = np.where(valid_units[:, np.newaxis], c_fl, dtype.type(0.0))
+
+    obs_num_l = int(num_u_scaled.sum())
+    obs_n = int(den_u.sum())
+    if has_ref:
+        obs_numer_int = obs_num_l
+        obs_denom_int = obs_n
+    else:
+        obs_nv = nv_matrix.sum(axis=0)
+        obs_denom_int = int(np.sum((obs_nv @ d_int) * obs_nv)) - int(obs_nv @ diag_d_int)
+        obs_numer_int = obs_num_l if constant_n else obs_num_l * (obs_n - 1)
+
+    obs_ratio = dtype.type(obs_numer_int) / dtype.type(obs_denom_int)
+    exact_refine = max_ratio_num * obs_denom_int >= max_exact // 2 or obs_numer_int * max_ratio_den >= max_exact // 2
+    alpha_exact = (
+        scale_l * d_scale * max_n <= max_exact
+        if has_ref
+        else (max_num_l * (max_n - 1) <= max_exact and scale_l * max_denom_e <= max_exact)
+    )
+    return _ExactBootstrapSpec(
+        dtype=dtype,
+        scale_l=scale_l,
+        d_scale=d_scale,
+        constant_n=constant_n,
+        num_u_scaled=num_u_scaled,
+        nv_matrix=nv_matrix,
+        den_u=den_u,
+        d_int=d_int,
+        diag_d_int=diag_d_int,
+        obs_numer_int=obs_numer_int,
+        obs_denom_int=obs_denom_int,
+        obs_ratio=obs_ratio,
+        exact_refine=exact_refine,
+        alpha_exact=alpha_exact,
+    )
+
+
+def _eval_non_marginal_batch(
+    w_batch_fl: npt.NDArray,
+    num_u: npt.NDArray,
+    den_u: npt.NDArray,
+    nv_matrix: npt.NDArray,
+    d: npt.NDArray,
+    diag_d: npt.NDArray,
+    de_fixed: float | np.floating | None,
+    alpha_spec: _ExactBootstrapSpec | None,
+    dtype_dt: np.dtype,
+    safe_de_min: Any,
+) -> tuple[npt.NDArray, npt.NDArray | None, npt.NDArray, npt.NDArray | None]:
+    """Evaluate a batch of non-marginal-dependent bootstrap resamples."""
+    n_star = w_batch_fl @ den_u
+    valid_n = n_star > 1
+    safe_n = np.maximum(n_star, 2)
+    use_exact = alpha_spec is not None and alpha_spec.alpha_exact
+
+    if use_exact:
+        assert alpha_spec is not None
+        num_star_l: npt.NDArray | None = w_batch_fl @ alpha_spec.num_u_scaled
+        assert num_star_l is not None
+        if de_fixed is not None:
+            denom_scale = dtype_dt.type(alpha_spec.scale_l * alpha_spec.d_scale)
+            do_star = np.where(valid_n, num_star_l / (safe_n * denom_scale), np.nan)
+            alpha_batch = np.where(valid_n, dtype_dt.type(1.0) - do_star / de_fixed, np.nan)
+            return alpha_batch, num_star_l, n_star, None
+        nv_star = w_batch_fl @ alpha_spec.nv_matrix
+        e_denom: npt.NDArray | None = (
+            np.sum((nv_star @ alpha_spec.d_int) * nv_star, axis=1) - nv_star @ alpha_spec.diag_d_int
+        )
+        assert e_denom is not None
+        ratio_num = num_star_l * (safe_n - 1)
+        ratio_den = e_denom * dtype_dt.type(alpha_spec.scale_l)
+        valid_mask = valid_n & (ratio_den > 0.0)
+        alpha_batch = np.where(valid_mask, dtype_dt.type(1.0) - ratio_num / np.maximum(ratio_den, safe_de_min), np.nan)
+        return alpha_batch, num_star_l, n_star, e_denom
+
+    num_star = w_batch_fl @ num_u
+    do_star = np.where(valid_n, num_star / safe_n, np.nan)
+    if de_fixed is not None:
+        alpha_batch = np.where(valid_n, dtype_dt.type(1.0) - do_star / de_fixed, np.nan)
+        return alpha_batch, None, n_star, None
+
+    nv_star = w_batch_fl @ nv_matrix
+    e_denom_std = np.sum((nv_star @ d) * nv_star, axis=1) - nv_star @ diag_d
+    de_star = np.where(valid_n, e_denom_std / (safe_n * (safe_n - 1)), 0.0)
+    valid_mask = valid_n & (de_star > 0.0)
+    alpha_batch = np.where(valid_mask, dtype_dt.type(1.0) - do_star / np.maximum(de_star, safe_de_min), np.nan)
+    return alpha_batch, None, n_star, e_denom_std
+
+
+def _count_exact_below(
+    w_batch: npt.NDArray,
+    w_batch_fl: npt.NDArray,
+    valid_batch: npt.NDArray[np.bool_],
+    num_star_l: npt.NDArray | None,
+    n_star: npt.NDArray,
+    e_denom: npt.NDArray | None,
+    has_ref: bool,
+    rank_spec: _ExactBootstrapSpec,
+    dtype_dt: np.dtype,
+) -> int:
+    """Count valid resamples in a batch whose exact rational alpha is strictly below observed alpha."""
+    if rank_spec.dtype == dtype_dt:
+        r_num_l = num_star_l if num_star_l is not None else w_batch_fl @ rank_spec.num_u_scaled
+        r_n = n_star
+        if has_ref:
+            r_e_denom = None
+        else:
+            assert e_denom is not None
+            r_e_denom = e_denom if num_star_l is not None else e_denom * rank_spec.dtype.type(rank_spec.d_scale)
+    else:
+        w_rank = w_batch.astype(rank_spec.dtype, copy=False)
+        r_num_l = w_rank @ rank_spec.num_u_scaled
+        r_n = w_rank @ rank_spec.den_u
+        if has_ref:
+            r_e_denom = None
+        else:
+            nv_rank = w_rank @ rank_spec.nv_matrix
+            r_e_denom = np.sum((nv_rank @ rank_spec.d_int) * nv_rank, axis=1) - nv_rank @ rank_spec.diag_d_int
+
+    if has_ref:
+        numer = r_num_l
+        denom = r_n
+    else:
+        assert r_e_denom is not None
+        numer = r_num_l if rank_spec.constant_n else r_num_l * (r_n - 1)
+        denom = r_e_denom
+
+    ratios = np.divide(numer, denom, out=np.zeros_like(denom), where=denom > 0)
+    count = int(np.count_nonzero(valid_batch & (ratios > rank_spec.obs_ratio)))
+    if rank_spec.exact_refine:
+        for idx in np.flatnonzero(valid_batch & (denom > 0) & (ratios == rank_spec.obs_ratio)):
+            if int(numer[idx]) * rank_spec.obs_denom_int > rank_spec.obs_numer_int * int(denom[idx]):
+                count += 1
+    return count
+
+
+def _eval_marginal_dep_resample(
+    w_i: npt.NDArray,
+    counts_float: npt.NDArray,
+    weights_md: npt.NDArray,
+    nv_matrix: npt.NDArray,
+    den_u: npt.NDArray,
+    domain: npt.NDArray,
+    distance_metric: DistanceMetric,
+    diag_idx: npt.NDArray[np.int_],
+    unit_chunk_size: int,
+    scale_l: int,
+    dtype_dt: np.dtype,
+) -> tuple[Any, Any]:
+    """Evaluate (alpha_val, disagreement_ratio) for a single marginal-dependent resample."""
+    nb = w_i @ den_u
+    if nb <= 1.0:
+        return np.nan, np.nan
+
+    v_domain_len = counts_float.shape[1]
+    nz = np.flatnonzero(w_i)
+    o_b = np.zeros((v_domain_len, v_domain_len), dtype=dtype_dt)
+    diag_sub = np.zeros(v_domain_len, dtype=dtype_dt)
+    for chunk_start in range(0, len(nz), unit_chunk_size):
+        chunk_nz = nz[chunk_start : chunk_start + unit_chunk_size]
+        w_chunk = w_i[chunk_nz]
+        c_chunk = counts_float[chunk_nz]
+        wgt_chunk = weights_md[chunk_nz]
+        c_w_chunk = w_chunk[:, np.newaxis] * c_chunk
+        o_b += c_w_chunk.T @ wgt_chunk
+        diag_sub += w_chunk @ wgt_chunk
+
+    o_b[diag_idx, diag_idx] -= diag_sub
+
+    nv_b = w_i @ nv_matrix
+    d_b = _distances(domain, distance_metric, nv_b, dtype=dtype_dt)
+    with np.errstate(over="ignore"):
+        e_unscaled = np.outer(nv_b, nv_b) - np.diagflat(nv_b)
+        e_num = (e_unscaled * d_b).sum()
+        if e_num == 0.0:
+            return np.nan, np.nan
+        o_num = (o_b * d_b).sum()
+        ratio_num = o_num * (nb - dtype_dt.type(1.0))
+        ratio_den = e_num * dtype_dt.type(scale_l)
+    if np.isfinite(ratio_num) and np.isfinite(ratio_den):
+        ratio = ratio_num / ratio_den
+        return dtype_dt.type(1.0) - ratio, ratio
+
+    e_b = _random_coincidences(nv_b, dtype=dtype_dt)
+    deb = (e_b * d_b).sum() / nb
+    dob = (o_num / nb) / dtype_dt.type(scale_l)
+    ratio = dob / deb
+    return dtype_dt.type(1.0) - ratio, ratio
 
 
 def bootstrap_ci(  # noqa: C901
@@ -2510,7 +2848,7 @@ def bootstrap_ci(  # noqa: C901
     is_marginal_dep = de_fixed is None and _is_metric_marginal_dependent(level_of_measurement)
 
     if not is_marginal_dep:
-        n_v = counts_float[valid_units].sum(axis=0, dtype=dtype_dt)
+        n_v = counts[valid_units].sum(axis=0, dtype=np.result_type(dtype_dt, np.float64)).astype(dtype_dt, copy=False)
         _, dist_n_v, _ = _compute_expected_coincidences(
             value_domain=domain,
             n_v=n_v,
@@ -2520,11 +2858,15 @@ def bootstrap_ci(  # noqa: C901
             random_coincidences=random_coincidences,
         )
         d: npt.NDArray | None = _distances(domain, distance_metric, dist_n_v, dtype=dtype_dt)
+        diag_d: npt.NDArray | None = np.diag(d)
         wd = weights @ d.T
-        num_u: npt.NDArray | None = np.sum(counts_float * wd, axis=1) - np.sum(weights * np.diag(d), axis=1)
+        num_u: npt.NDArray | None = np.sum(counts_float * wd, axis=1) - np.sum(weights * diag_d, axis=1)
+        alpha_spec = _prepare_exact_bootstrap_spec(counts, pairable, valid_units, d, has_ref, dtype_dt)
     else:
         d = None
+        diag_d = None
         num_u = None
+        alpha_spec = None
 
     rng = _get_rng(random_state)
     p_units = [1.0 / n_units] * n_units
@@ -2532,7 +2874,56 @@ def bootstrap_ci(  # noqa: C901
     batch_size = min(n_resamples, max(1, 1_000_000 // max(per_resample, 1)))
 
     diag_idx = np.arange(v_domain_len) if is_marginal_dep else None
+    unit_chunk_size = max(1, 100_000 // max(v_domain_len, 1)) if is_marginal_dep else 1
+    safe_de_min = dtype_dt.type(np.finfo(dtype_dt).tiny)
 
+    weights_md = weights
+    scale_l_md = 1
+    obs_ratio_md: Any = None
+    if is_marginal_dep:
+        assert diag_idx is not None
+        max_exact_dt = _max_exact_int(dtype_dt)
+        max_n_md = n_units * int(np.max(pairable[valid_units]))
+        cand_l_md = _bounded_lcm(pairable[valid_units] - 1, max_exact_dt)
+        if cand_l_md is not None and cand_l_md * max_n_md <= max_exact_dt:
+            scale_md = np.where(valid_units, cand_l_md // np.maximum(pairable - 1, 1), 0).astype(dtype_dt, copy=False)
+            weights_md = counts_float * scale_md[:, np.newaxis]
+            scale_l_md = cand_l_md
+        if method == "bca":
+            _, obs_ratio_md = _eval_marginal_dep_resample(
+                np.ones(n_units, dtype=dtype_dt),
+                counts_float,
+                weights_md,
+                nv_matrix,
+                den_u,
+                domain,
+                distance_metric,
+                diag_idx,
+                unit_chunk_size,
+                scale_l_md,
+                dtype_dt,
+            )
+
+    rank_spec: _ExactBootstrapSpec | None = None
+    if method == "bca" and not is_marginal_dep:
+        assert d is not None
+        rank_dtype = np.result_type(dtype_dt, np.float64)
+        if rank_dtype == dtype_dt:
+            rank_spec = alpha_spec
+        else:
+            n_v_rank = counts[valid_units].sum(axis=0, dtype=rank_dtype)
+            _, dist_n_v_rank, _ = _compute_expected_coincidences(
+                value_domain=domain,
+                n_v=n_v_rank,
+                dtype=rank_dtype,
+                all_rel_arr=all_rel_arr,
+                all_value_counts=all_value_counts,
+                random_coincidences=random_coincidences,
+            )
+            d_rank = _distances(domain, distance_metric, dist_n_v_rank, dtype=rank_dtype)
+            rank_spec = _prepare_exact_bootstrap_spec(counts, pairable, valid_units, d_rank, has_ref, rank_dtype)
+
+    n_below = 0
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
@@ -2541,59 +2932,53 @@ def bootstrap_ci(  # noqa: C901
 
         if is_marginal_dep:
             assert diag_idx is not None
-            unit_chunk_size = max(1, 100_000 // max(v_domain_len, 1))
             for i in range(b_count):
                 w_i = w_batch[i].astype(dtype_dt, copy=False)
-                nb = float(w_i @ den_u)
-                if nb <= 1.0:
-                    alpha_star[start + i] = np.nan
-                    continue
-
-                nz = np.flatnonzero(w_i)
-                o_b = np.zeros((v_domain_len, v_domain_len), dtype=dtype_dt)
-                diag_sub = np.zeros(v_domain_len, dtype=dtype_dt)
-                for chunk_start in range(0, len(nz), unit_chunk_size):
-                    chunk_nz = nz[chunk_start : chunk_start + unit_chunk_size]
-                    w_chunk = w_i[chunk_nz]
-                    c_chunk = counts_float[chunk_nz]
-                    wgt_chunk = weights[chunk_nz]
-                    c_w_chunk = w_chunk[:, np.newaxis] * c_chunk
-                    o_b += c_w_chunk.T @ wgt_chunk
-                    diag_sub += w_chunk @ wgt_chunk
-
-                o_b[diag_idx, diag_idx] -= diag_sub
-
-                nv_b = np.sum(o_b, axis=1)
-                e_b = _random_coincidences(nv_b, dtype=dtype_dt)
-                d_b = _distances(domain, distance_metric, nv_b, dtype=dtype_dt)
-                deb = (e_b * d_b).sum() / nb
-                if deb == 0.0:
-                    alpha_star[start + i] = np.nan
-                    continue
-                dob = (o_b * d_b).sum() / nb
-                alpha_star[start + i] = 1.0 - dob / deb
+                a_val, ratio_val = _eval_marginal_dep_resample(
+                    w_i,
+                    counts_float,
+                    weights_md,
+                    nv_matrix,
+                    den_u,
+                    domain,
+                    distance_metric,
+                    diag_idx,
+                    unit_chunk_size,
+                    scale_l_md,
+                    dtype_dt,
+                )
+                alpha_star[start + i] = a_val
+                if obs_ratio_md is not None and np.isfinite(a_val) and ratio_val > obs_ratio_md:
+                    n_below += 1
         else:
             w_batch_fl = w_batch.astype(dtype_dt, copy=False)
-            assert num_u is not None
-            num_star = w_batch_fl @ num_u
-            n_star = w_batch_fl @ den_u
-            valid_n = n_star > 1
-            safe_n = np.maximum(n_star, 2)
-            do_star = np.where(valid_n, num_star / safe_n, np.nan)
+            assert num_u is not None and d is not None and diag_d is not None
+            alpha_batch, num_star_l, n_star, e_denom = _eval_non_marginal_batch(
+                w_batch_fl,
+                num_u,
+                den_u,
+                nv_matrix,
+                d,
+                diag_d,
+                de_fixed,
+                alpha_spec,
+                dtype_dt,
+                safe_de_min,
+            )
+            alpha_star[start:end] = alpha_batch
 
-            if de_fixed is not None:
-                de_star = np.full(b_count, de_fixed, dtype=dtype_dt)
-            else:
-                assert d is not None
-                nv_star = w_batch_fl @ nv_matrix
-                quad = np.sum((nv_star @ d) * nv_star, axis=1)
-                diag_term = nv_star @ np.diag(d)
-                de_denom = safe_n * (safe_n - 1)
-                de_star = np.where(valid_n, (quad - diag_term) / de_denom, 0.0)
-
-            valid_mask = valid_n & (de_star > 0.0)
-            safe_de_min = dtype_dt.type(np.finfo(dtype_dt).tiny)
-            alpha_star[start:end] = np.where(valid_mask, 1.0 - do_star / np.maximum(de_star, safe_de_min), np.nan)
+            if rank_spec is not None:
+                n_below += _count_exact_below(
+                    w_batch,
+                    w_batch_fl,
+                    np.isfinite(alpha_batch),
+                    num_star_l,
+                    n_star,
+                    e_denom,
+                    has_ref,
+                    rank_spec,
+                    dtype_dt,
+                )
 
     finite_mask = np.isfinite(alpha_star)
     valid_alphas = alpha_star[finite_mask]
@@ -2628,9 +3013,25 @@ def bootstrap_ci(  # noqa: C901
         ci_low = float(observed_alpha - z * se)
         ci_high = float(observed_alpha + z * se)
     elif method == "bca":
+        if not is_marginal_dep and rank_spec is None:
+            assert num_u is not None and d is not None and diag_d is not None
+            obs_boot_arr, _, _, _ = _eval_non_marginal_batch(
+                np.ones((1, n_units), dtype=dtype_dt),
+                num_u,
+                den_u,
+                nv_matrix,
+                d,
+                diag_d,
+                de_fixed,
+                alpha_spec,
+                dtype_dt,
+                safe_de_min,
+            )
+            obs_ref = obs_boot_arr[0] if np.isfinite(obs_boot_arr[0]) else observed_alpha
+            n_below = int(np.count_nonzero(valid_alphas < obs_ref))
         ci_low, ci_high = _compute_bca_interval(
             valid_alphas=valid_alphas,
-            observed_alpha=observed_alpha,
+            n_below=n_below,
             confidence_level=confidence_level,
             num_u=num_u,
             den_u=den_u,
