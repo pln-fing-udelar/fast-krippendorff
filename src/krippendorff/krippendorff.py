@@ -4292,12 +4292,629 @@ def _interval_y_and_exact_z(
     return y_domain, d_mult, exact_int_z
 
 
+class _NominalPartition(NamedTuple):
+    """Category partition separating singleton-unit from multi-unit categories for matrix-free nominal bootstrap."""
+
+    n_shared: int
+    q_uniq_f: npt.NDArray[np.float64]
+    nv_shared_f: npt.NDArray[np.float64] | None
+    u_sh: npt.NDArray[np.intp]
+    v_sh: npt.NDArray[np.intp]
+    c_sh_f: npt.NDArray[np.float64]
+    u_v_min: npt.NDArray[np.intp]
+    u_v_max: npt.NDArray[np.intp]
+
+
+def _partition_nominal_categories(
+    grp_u: npt.NDArray[np.intp],
+    grp_v: npt.NDArray[np.intp],
+    grp_c_f: npt.NDArray[np.float64],
+    n_units: int,
+    n_values: int,
+) -> _NominalPartition:
+    """Partition nominal categories into singleton-unit (O(N)) and shared-unit structures."""
+    cat_deg = np.bincount(grp_v, minlength=n_values)
+    is_shared = cat_deg >= 2
+    is_single_entry = ~is_shared[grp_v]
+    q_uniq_f = np.asarray(
+        np.bincount(grp_u[is_single_entry], weights=grp_c_f[is_single_entry] ** 2, minlength=n_units),
+        dtype=np.float64,
+    )
+
+    n_shared = int(np.count_nonzero(is_shared))
+    shared_mask = is_shared[grp_v]
+    u_sh = grp_u[shared_mask]
+    c_sh_f = grp_c_f[shared_mask]
+    v_remap = np.full(n_values, -1, dtype=np.intp)
+    v_remap[is_shared] = np.arange(n_shared, dtype=np.intp)
+    v_sh = v_remap[grp_v[shared_mask]]
+
+    nv_shared_f: npt.NDArray[np.float64] | None = None
+    if n_shared > 0 and n_units * n_shared <= 1_000_000:
+        nv_shared_f = np.zeros((n_units, n_shared), dtype=np.float64)
+        nv_shared_f[u_sh, v_sh] = c_sh_f
+
+    u_v_min = np.full(n_units, n_values, dtype=np.intp)
+    u_v_max = np.full(n_units, -1, dtype=np.intp)
+    np.minimum.at(u_v_min, grp_u, grp_v)
+    np.maximum.at(u_v_max, grp_u, grp_v)
+    return _NominalPartition(n_shared, q_uniq_f, nv_shared_f, u_sh, v_sh, c_sh_f, u_v_min, u_v_max)
+
+
+def _nominal_batch_sum_nv_sq(
+    w_batch: npt.NDArray,
+    part: _NominalPartition,
+    out_dt: np.dtype,
+) -> npt.NDArray:
+    """Compute sum_v (n_v*)^2 for each resample row in w_batch without (V, V) matrices."""
+    w_dt = w_batch.astype(out_dt, copy=False)
+    res = (w_dt * w_dt) @ part.q_uniq_f.astype(out_dt, copy=False)
+    if part.nv_shared_f is not None:
+        nv_sh = w_dt @ part.nv_shared_f.astype(out_dt, copy=False)
+        return res + np.sum(nv_sh * nv_sh, axis=1)
+    if part.n_shared > 0:
+        w_f64 = w_batch.astype(np.float64, copy=False)
+        shared_sq = np.empty(len(w_batch), dtype=np.float64)
+        for i in range(len(w_batch)):
+            nv_i = np.asarray(
+                np.bincount(part.v_sh, weights=w_f64[i, part.u_sh] * part.c_sh_f, minlength=part.n_shared),
+                dtype=np.float64,
+            )
+            shared_sq[i] = float(np.sum(nv_i * nv_i))
+        return res + shared_sq.astype(out_dt, copy=False)
+    return res
+
+
+class _ExactNominalBootstrapSpec(NamedTuple):
+    """Precomputed exact integer-scaled terms for tie-safe matrix-free nominal bootstrap."""
+
+    dtype: np.dtype
+    scale_l: int
+    constant_n: bool
+    den_u: npt.NDArray
+    num_u_scaled: npt.NDArray
+    obs_numer_int: int
+    obs_denom_int: int
+    obs_ratio: Any
+    exact_refine: bool
+    alpha_exact: bool
+
+
+def _prepare_exact_nominal_spec(
+    grp_u: npt.NDArray[np.intp],
+    grp_v: npt.NDArray[np.intp],
+    grp_c: npt.NDArray[np.int_],
+    m_u: npt.NDArray[np.int_],
+    valid_u: npt.NDArray[np.bool_],
+    n_values: int,
+    has_ref: bool,
+    spec_dt: np.dtype,
+) -> _ExactNominalBootstrapSpec | None:
+    """Build exact integer-scaled nominal bootstrap terms if worst-case resamples stay exact in spec_dt."""
+    n_units = len(m_u)
+    valid_idx = np.flatnonzero(valid_u)
+    max_m = int(np.max(m_u[valid_idx]))
+    max_n = n_units * max_m
+    max_exact = _max_exact_int(spec_dt)
+    if max_m > (1 << 30) or max_n > max_exact or (not has_ref and max_n * max_n > max_exact):
+        return None
+    scale_l = _bounded_lcm(m_u[valid_idx] - 1, max_exact)
+    if scale_l is None:
+        return None
+
+    unit_dis_int = np.zeros(n_units, dtype=np.int64)
+    np.add.at(unit_dis_int, grp_u, grp_c * (m_u[grp_u] - grp_c))
+    scale_arr_int = np.zeros(n_units, dtype=np.int64)
+    scale_arr_int[valid_idx] = scale_l // (m_u[valid_idx] - 1)
+    max_num_u_l = max(int(unit_dis_int[u]) * int(scale_arr_int[u]) for u in valid_idx)
+    max_num_l = n_units * max_num_u_l
+
+    constant_n = bool(np.all(m_u == m_u[0]))
+    if has_ref:
+        max_ratio_num = max_num_l
+        max_ratio_den = max_n
+    elif constant_n:
+        max_ratio_num = max_num_l
+        max_ratio_den = max_n * max_n
+    else:
+        max_ratio_num = max_num_l * (max_n - 1)
+        max_ratio_den = max_n * max_n
+
+    if max_ratio_num > max_exact or max_ratio_den > max_exact:
+        return None
+
+    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
+    num_u_scaled = unit_dis_int.astype(spec_dt) * scale_arr_int.astype(spec_dt)
+    obs_num_l = int(np.sum(num_u_scaled))
+    obs_n = int(np.sum(den_u_int))
+    if has_ref:
+        obs_numer_int = obs_num_l
+        obs_denom_int = obs_n
+    else:
+        n_v_int = np.zeros(n_values, dtype=np.int64)
+        np.add.at(n_v_int, grp_v, grp_c)
+        obs_denom_int = int(np.sum(n_v_int * (obs_n - n_v_int)))
+        obs_numer_int = obs_num_l if constant_n else obs_num_l * (obs_n - 1)
+
+    obs_ratio = spec_dt.type(obs_numer_int) / spec_dt.type(obs_denom_int)
+    exact_refine = max_ratio_num * obs_denom_int >= max_exact // 2 or obs_numer_int * max_ratio_den >= max_exact // 2
+    alpha_exact = (
+        scale_l * max_n <= max_exact
+        if has_ref
+        else (max_num_l * (max_n - 1) <= max_exact and scale_l * max_n * max_n <= max_exact)
+    )
+    return _ExactNominalBootstrapSpec(
+        dtype=spec_dt,
+        scale_l=scale_l,
+        constant_n=constant_n,
+        den_u=den_u_int.astype(spec_dt),
+        num_u_scaled=num_u_scaled,
+        obs_numer_int=obs_numer_int,
+        obs_denom_int=obs_denom_int,
+        obs_ratio=obs_ratio,
+        exact_refine=exact_refine,
+        alpha_exact=alpha_exact,
+    )
+
+
+def _count_exact_nominal_below(
+    w_batch: npt.NDArray,
+    valid_batch: npt.NDArray[np.bool_],
+    num_star_l: npt.NDArray | None,
+    n_star: npt.NDArray | None,
+    e_denom: npt.NDArray | None,
+    part: _NominalPartition,
+    has_ref: bool,
+    rank_spec: _ExactNominalBootstrapSpec,
+) -> int:
+    """Count valid resamples whose exact rational nominal alpha is strictly below observed alpha."""
+    if num_star_l is None or n_star is None:
+        w_dt = w_batch.astype(rank_spec.dtype, copy=False)
+        r_n = w_dt @ rank_spec.den_u
+        r_num_l = w_dt @ rank_spec.num_u_scaled
+        r_e_denom = None if has_ref else r_n * r_n - _nominal_batch_sum_nv_sq(w_batch, part, rank_spec.dtype)
+    else:
+        r_n = n_star
+        r_num_l = num_star_l
+        r_e_denom = e_denom
+
+    if has_ref:
+        numer = r_num_l
+        denom = r_n
+    else:
+        assert r_e_denom is not None
+        numer = r_num_l if rank_spec.constant_n else r_num_l * (r_n - 1)
+        denom = r_e_denom
+
+    ratios = np.divide(numer, denom, out=np.zeros_like(denom), where=denom > 0)
+    count = int(np.count_nonzero(valid_batch & (ratios > rank_spec.obs_ratio)))
+    if rank_spec.exact_refine:
+        for idx in np.flatnonzero(valid_batch & (denom > 0) & (ratios == rank_spec.obs_ratio)):
+            if int(numer[idx]) * rank_spec.obs_denom_int > rank_spec.obs_numer_int * int(denom[idx]):
+                count += 1
+    return count
+
+
+def _nominal_jackknife(
+    grp_u: npt.NDArray[np.intp],
+    grp_v: npt.NDArray[np.intp],
+    grp_c_f: npt.NDArray[np.float64],
+    m_u_f: npt.NDArray[np.float64],
+    num_u_f: npt.NDArray[np.float64],
+    valid_u: npt.NDArray[np.bool_],
+    part: _NominalPartition,
+    de_fixed: float | None,
+    n_values: int,
+) -> npt.NDArray[np.float64]:
+    """Compute nominal BCa leave-one-out jackknife estimates in O(nnz + N + V)."""
+    n_j = float(np.sum(m_u_f)) - m_u_f
+    num_j = float(np.sum(num_u_f)) - num_u_f
+    valid_j = n_j > 1.0
+    safe_nj = np.maximum(n_j, 2.0)
+    do_j = np.where(valid_j, num_j / safe_nj, np.nan)
+    if de_fixed is not None:
+        return np.where(valid_j, 1.0 - do_j / de_fixed, np.nan)
+
+    n_v = np.asarray(np.bincount(grp_v, weights=grp_c_f, minlength=n_values), dtype=np.float64)
+    total_nv2 = float(np.sum(n_v * n_v))
+    dot_u = np.asarray(np.bincount(grp_u, weights=n_v[grp_v] * grp_c_f, minlength=len(m_u_f)), dtype=np.float64)
+    c2_u = np.asarray(np.bincount(grp_u, weights=grp_c_f * grp_c_f, minlength=len(m_u_f)), dtype=np.float64)
+    e_denom_j = np.where(valid_j, n_j * n_j - (total_nv2 - 2.0 * dot_u + c2_u), 0.0)
+    for idx in np.flatnonzero(valid_j & (e_denom_j <= 1e-12 * n_j * n_j)):
+        active = valid_u.copy()
+        active[idx] = False
+        if int(np.min(part.u_v_min[active])) == int(np.max(part.u_v_max[active])):
+            e_denom_j[idx] = 0.0
+    de_j = np.where(valid_j, e_denom_j / (safe_nj * (safe_nj - 1.0)), 0.0)
+    valid_m = valid_j & (de_j > 0.0)
+    return np.where(valid_m, 1.0 - do_j / np.maximum(de_j, float(np.finfo(np.float64).tiny)), np.nan)
+
+
+def _eval_exact_nominal_batch(
+    w_batch: npt.NDArray,
+    spec: _ExactNominalBootstrapSpec,
+    part: _NominalPartition,
+    de_fixed: float | np.floating | None,
+    safe_de_min: Any,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray | None]:
+    """Evaluate exact integer nominal bootstrap alphas for one batch."""
+    dt = spec.dtype
+    w_dt = w_batch.astype(dt, copy=False)
+    n_star = w_dt @ spec.den_u
+    num_star_l = w_dt @ spec.num_u_scaled
+    valid_n = n_star > 1
+    safe_n = np.maximum(n_star, 2)
+    if de_fixed is not None:
+        do_star = np.where(valid_n, num_star_l / (safe_n * dt.type(spec.scale_l)), np.nan)
+        alpha_batch = np.where(valid_n, dt.type(1.0) - do_star / de_fixed, np.nan)
+        return alpha_batch, num_star_l, n_star, None
+    e_denom = n_star * n_star - _nominal_batch_sum_nv_sq(w_batch, part, dt)
+    ratio_num = num_star_l * (safe_n - 1)
+    ratio_den = e_denom * dt.type(spec.scale_l)
+    valid_mask = valid_n & (ratio_den > 0.0)
+    alpha_batch = np.where(valid_mask, dt.type(1.0) - ratio_num / np.maximum(ratio_den, safe_de_min), np.nan)
+    return alpha_batch, num_star_l, n_star, e_denom
+
+
+def _eval_float_nominal_batch(
+    w_batch: npt.NDArray,
+    m_u_f: npt.NDArray[np.float64],
+    num_u_f: npt.NDArray[np.float64],
+    valid_u: npt.NDArray[np.bool_],
+    part: _NominalPartition,
+    de_fixed: float | None,
+    dtype_dt: np.dtype,
+) -> npt.NDArray:
+    """Evaluate float64 nominal bootstrap alphas for one batch."""
+    w_f64 = w_batch.astype(np.float64, copy=False)
+    n_star = w_f64 @ m_u_f
+    num_star = w_f64 @ num_u_f
+    valid_n = n_star > 1.0
+    safe_n = np.maximum(n_star, 2.0)
+    do_star = np.where(valid_n, num_star / safe_n, np.nan)
+    if de_fixed is not None:
+        return np.where(valid_n, dtype_dt.type(1.0) - (do_star / de_fixed).astype(dtype_dt), np.nan)
+    e_denom = np.where(valid_n, n_star * n_star - _nominal_batch_sum_nv_sq(w_batch, part, np.dtype(np.float64)), 0.0)
+    for idx in np.flatnonzero(valid_n & (e_denom <= 1e-12 * n_star * n_star)):
+        active = (w_batch[idx] > 0) & valid_u
+        if int(np.min(part.u_v_min[active])) == int(np.max(part.u_v_max[active])):
+            e_denom[idx] = 0.0
+    de_star = np.where(valid_n, e_denom / (safe_n * (safe_n - 1.0)), 0.0)
+    valid_mask = valid_n & (de_star > 0.0)
+    ratios = np.where(valid_mask, do_star / np.maximum(de_star, float(np.finfo(np.float64).tiny)), np.nan)
+    return np.where(valid_mask, dtype_dt.type(1.0) - ratios.astype(dtype_dt), np.nan)
+
+
+def _bootstrap_nominal_sparse(
+    obs: _SparseRatings,
+    has_ref: bool,
+    obs_res: AlphaResult[Any],
+    dtype_dt: np.dtype,
+    n_resamples: int,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
+    """Matrix-free bootstrap engine for nominal metric using singleton-unit + shared-category decomposition."""
+    n_units = obs.n_units
+    n_values = len(obs.domain)
+    u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
+    if c_p is not None:
+        grp_u, grp_v, grp_c = u_p, v_p, c_p
+    else:
+        keys = u_p.astype(np.int64) * np.int64(n_values) + v_p.astype(np.int64)
+        uniq_keys, grp_c = np.unique(keys, return_counts=True)
+        grp_u = (uniq_keys // np.int64(n_values)).astype(np.intp, copy=False)
+        grp_v = (uniq_keys % np.int64(n_values)).astype(np.intp, copy=False)
+
+    m_u_f = np.where(valid_u, m_u, 0).astype(np.float64)
+    grp_c_f = grp_c.astype(np.float64)
+    unit_dis_f = np.asarray(
+        np.bincount(grp_u, weights=grp_c_f * (m_u_f[grp_u] - grp_c_f), minlength=n_units), dtype=np.float64
+    )
+    num_u_f = np.where(valid_u, unit_dis_f / np.maximum(m_u_f - 1.0, 1.0), 0.0)
+    part = _partition_nominal_categories(grp_u, grp_v, grp_c_f, n_units, n_values)
+    de_fixed_dt = obs_res.d_e if has_ref else None
+    de_fixed_f = float(obs_res.d_e) if has_ref else None
+
+    alpha_spec = _prepare_exact_nominal_spec(grp_u, grp_v, grp_c, m_u, valid_u, n_values, has_ref, dtype_dt)
+    rank_spec: _ExactNominalBootstrapSpec | None = None
+    if method == "bca":
+        rank_dt = np.result_type(dtype_dt, np.float64)
+        rank_spec = (
+            alpha_spec
+            if rank_dt == dtype_dt
+            else _prepare_exact_nominal_spec(grp_u, grp_v, grp_c, m_u, valid_u, n_values, has_ref, rank_dt)
+        )
+
+    use_exact = alpha_spec is not None and alpha_spec.alpha_exact
+    per_resample = n_units + (part.n_shared if part.nv_shared_f is not None else 0)
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(per_resample, 1)))
+    p_units = [1.0 / n_units] * n_units
+    safe_de_min = dtype_dt.type(np.finfo(dtype_dt).tiny)
+    alpha_star = np.empty(n_resamples, dtype=dtype_dt)
+    n_below = 0
+
+    for start in range(0, n_resamples, batch_size):
+        end = min(start + batch_size, n_resamples)
+        w_batch = rng.multinomial(n_units, p_units, size=end - start)
+        if use_exact:
+            assert alpha_spec is not None
+            alpha_batch, num_l, n_s, e_d = _eval_exact_nominal_batch(
+                w_batch, alpha_spec, part, de_fixed_dt, safe_de_min
+            )
+        else:
+            alpha_batch = _eval_float_nominal_batch(w_batch, m_u_f, num_u_f, valid_u, part, de_fixed_f, dtype_dt)
+            num_l = n_s = e_d = None
+        alpha_star[start:end] = alpha_batch
+        if rank_spec is not None:
+            same_dt = use_exact and rank_spec.dtype == dtype_dt
+            n_below += _count_exact_nominal_below(
+                w_batch,
+                np.isfinite(alpha_batch),
+                num_l if same_dt else None,
+                n_s if same_dt else None,
+                e_d if same_dt else None,
+                part,
+                has_ref,
+                rank_spec,
+            )
+
+    alpha_jack: npt.NDArray | None = None
+    if method == "bca":
+        if rank_spec is None:
+            obs_arr = _eval_float_nominal_batch(
+                np.ones((1, n_units), dtype=np.int_), m_u_f, num_u_f, valid_u, part, de_fixed_f, dtype_dt
+            )
+            obs_ref = obs_arr[0] if np.isfinite(obs_arr[0]) else obs_res.alpha
+            n_below = int(np.count_nonzero(alpha_star[np.isfinite(alpha_star)] < obs_ref))
+        alpha_jack = _nominal_jackknife(grp_u, grp_v, grp_c_f, m_u_f, num_u_f, valid_u, part, de_fixed_f, n_values)
+    return alpha_star, n_below, alpha_jack, m_u_f
+
+
+def _eval_ordinal_exact_resample(
+    w_int: npt.NDArray[np.int64],
+    u_p: npt.NDArray[np.intp],
+    v_p: npt.NDArray[np.intp],
+    c_p: npt.NDArray[np.int_] | None,
+    m_u_valid_int: npt.NDArray[np.int64],
+    scale_arr_int: npt.NDArray[np.int64],
+    scale_l: int,
+    n_units: int,
+    n_values: int,
+    dtype_dt: np.dtype,
+    max_exact: int,
+) -> tuple[Any, int, int]:
+    """Evaluate one exact integer ordinal resample via centered doubled mid-ranks."""
+    nb = int(np.sum(w_int * m_u_valid_int))
+    if nb <= 1:
+        return np.nan, 0, 0
+    w_v = w_int[u_p] if c_p is None else w_int[u_p] * c_p
+    nv_b = np.asarray(np.bincount(v_p, weights=w_v.astype(np.float64), minlength=n_values), dtype=np.int64)
+    two_z = 2 * np.cumsum(nv_b) - nv_b - nb
+    e_num_4 = int(np.sum(nv_b * two_z * two_z))
+    if e_num_4 == 0:
+        return np.nan, 0, 0
+    tz_obs = two_z[v_p]
+    if c_p is None:
+        s1_u = np.asarray(np.bincount(u_p, weights=tz_obs.astype(np.float64), minlength=n_units), dtype=np.int64)
+        s2_u = np.asarray(
+            np.bincount(u_p, weights=(tz_obs * tz_obs).astype(np.float64), minlength=n_units), dtype=np.int64
+        )
+    else:
+        c_p_f = c_p.astype(np.float64)
+        s1_u = np.asarray(
+            np.bincount(u_p, weights=c_p_f * tz_obs.astype(np.float64), minlength=n_units), dtype=np.int64
+        )
+        s2_u = np.asarray(
+            np.bincount(u_p, weights=c_p_f * (tz_obs * tz_obs).astype(np.float64), minlength=n_units), dtype=np.int64
+        )
+    unit_pair_4 = 2 * (m_u_valid_int * s2_u - s1_u * s1_u)
+    o_num_4_scaled = int(np.sum(w_int * unit_pair_4 * scale_arr_int))
+    ratio_num = o_num_4_scaled * (nb - 1)
+    ratio_den = 2 * nb * scale_l * e_num_4
+    if ratio_num <= max_exact and ratio_den <= max_exact:
+        alpha_val = dtype_dt.type(1.0) - dtype_dt.type(ratio_num) / dtype_dt.type(ratio_den)
+    else:
+        alpha_val = dtype_dt.type(1.0) - dtype_dt.type(ratio_num / ratio_den)
+    return alpha_val, ratio_num, ratio_den
+
+
+def _eval_ordinal_float_resample(
+    w_f: npt.NDArray[np.float64],
+    u_p: npt.NDArray[np.intp],
+    v_p: npt.NDArray[np.intp],
+    c_p_f: npt.NDArray[np.float64] | None,
+    m_u_f: npt.NDArray[np.float64],
+    safe_m_u: npt.NDArray[np.float64],
+    m_scale: npt.NDArray[np.float64],
+    valid_u: npt.NDArray[np.bool_],
+    n_units: int,
+    n_values: int,
+    dtype_dt: np.dtype,
+) -> tuple[Any, float]:
+    """Evaluate one float64 ordinal resample via centered mid-ranks in O(nnz + V)."""
+    nb = float(np.sum(w_f * m_u_f))
+    if nb <= 1.0:
+        return np.nan, np.nan
+    w_v = w_f[u_p] if c_p_f is None else w_f[u_p] * c_p_f
+    nv_b = np.asarray(np.bincount(v_p, weights=w_v, minlength=n_values), dtype=np.float64)
+    z = np.cumsum(nv_b) - 0.5 * nv_b - 0.5 * nb
+    de = 2.0 * float(np.sum(nv_b * z * z)) / (nb - 1.0)
+    if de <= 0.0:
+        return np.nan, np.nan
+    z_obs = z[v_p]
+    sum_u = np.asarray(
+        np.bincount(u_p, weights=z_obs if c_p_f is None else c_p_f * z_obs, minlength=n_units), dtype=np.float64
+    )
+    mean_u = np.where(valid_u, sum_u / safe_m_u, 0.0)
+    diff_u = z_obs - mean_u[u_p]
+    ss_u = np.asarray(
+        np.bincount(u_p, weights=diff_u * diff_u if c_p_f is None else c_p_f * (diff_u * diff_u), minlength=n_units),
+        dtype=np.float64,
+    )
+    do = 2.0 * float(np.sum(w_f * m_scale * ss_u)) / nb
+    ratio = do / de
+    return dtype_dt.type(1.0) - dtype_dt.type(ratio), ratio
+
+
+def _run_ordinal_exact_bootstrap(
+    u_p: npt.NDArray[np.intp],
+    v_p: npt.NDArray[np.intp],
+    c_p: npt.NDArray[np.int_] | None,
+    m_u: npt.NDArray[np.int_],
+    valid_u: npt.NDArray[np.bool_],
+    valid_idx: npt.NDArray[np.intp],
+    scale_l: int,
+    n_units: int,
+    n_values: int,
+    dtype_dt: np.dtype,
+    n_resamples: int,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray, int, npt.NDArray | None]:
+    """Run exact integer ordinal bootstrap resamples and optional BCa jackknife."""
+    m_u_valid_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
+    scale_arr_int = np.zeros(n_units, dtype=np.int64)
+    scale_arr_int[valid_idx] = scale_l // (m_u[valid_idx] - 1)
+    max_exact = _max_exact_int(dtype_dt)
+    p_units = [1.0 / n_units] * n_units
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    alpha_star = np.empty(n_resamples, dtype=dtype_dt)
+    n_below = 0
+
+    obs_num = obs_den = 0
+    if method == "bca":
+        _, obs_num, obs_den = _eval_ordinal_exact_resample(
+            np.ones(n_units, dtype=np.int64),
+            u_p,
+            v_p,
+            c_p,
+            m_u_valid_int,
+            scale_arr_int,
+            scale_l,
+            n_units,
+            n_values,
+            dtype_dt,
+            max_exact,
+        )
+    for start in range(0, n_resamples, batch_size):
+        end = min(start + batch_size, n_resamples)
+        w_batch = rng.multinomial(n_units, p_units, size=end - start).astype(np.int64, copy=False)
+        for i in range(end - start):
+            a_val, r_num, r_den = _eval_ordinal_exact_resample(
+                w_batch[i],
+                u_p,
+                v_p,
+                c_p,
+                m_u_valid_int,
+                scale_arr_int,
+                scale_l,
+                n_units,
+                n_values,
+                dtype_dt,
+                max_exact,
+            )
+            alpha_star[start + i] = a_val
+            if method == "bca" and r_den > 0 and r_num * obs_den > obs_num * r_den:
+                n_below += 1
+
+    alpha_jack: npt.NDArray | None = None
+    if method == "bca":
+        alpha_jack = np.empty(n_units, dtype=np.float64)
+        w_j = np.ones(n_units, dtype=np.int64)
+        f64_dt = np.dtype(np.float64)
+        f64_max = _max_exact_int(f64_dt)
+        for u in range(n_units):
+            w_j[u] = 0
+            alpha_jack[u], _, _ = _eval_ordinal_exact_resample(
+                w_j, u_p, v_p, c_p, m_u_valid_int, scale_arr_int, scale_l, n_units, n_values, f64_dt, f64_max
+            )
+            w_j[u] = 1
+    return alpha_star, n_below, alpha_jack
+
+
+def _bootstrap_ordinal_sparse(
+    obs: _SparseRatings,
+    dtype_dt: np.dtype,
+    n_resamples: int,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
+    """Matrix-free O(B*(nnz + V)) bootstrap engine for marginal-dependent ordinal metric."""
+    n_units = obs.n_units
+    n_values = len(obs.domain)
+    u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
+    valid_idx = np.flatnonzero(valid_u)
+    m_u_f = np.where(valid_u, m_u, 0).astype(np.float64)
+    safe_m_u = np.where(valid_u, m_u_f, 1.0)
+    m_scale = np.where(valid_u, m_u_f / np.maximum(m_u_f - 1.0, 1.0), 0.0)
+    c_p_f = c_p.astype(np.float64) if c_p is not None else None
+
+    max_m = int(np.max(m_u[valid_idx]))
+    max_n = n_units * max_m
+    scale_l = _bounded_lcm(m_u[valid_idx] - 1, _max_exact_int(np.result_type(dtype_dt, np.float64)))
+    use_exact = (
+        scale_l is not None
+        and max_m * max_n * max_n <= (1 << 50)
+        and 2 * max_m * max_m * max_n * max_n <= (1 << 60)
+        and scale_l * 2 * max_n * max_m * max_n * max_n <= (1 << 62)
+    )
+
+    if use_exact:
+        assert scale_l is not None
+        alpha_star, n_below, alpha_jack = _run_ordinal_exact_bootstrap(
+            u_p, v_p, c_p, m_u, valid_u, valid_idx, scale_l, n_units, n_values, dtype_dt, n_resamples, method, rng
+        )
+        return alpha_star, n_below, alpha_jack, m_u_f
+
+    p_units = [1.0 / n_units] * n_units
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    alpha_star = np.empty(n_resamples, dtype=dtype_dt)
+    n_below = 0
+    obs_ratio_f = np.nan
+    if method == "bca":
+        _, obs_ratio_f = _eval_ordinal_float_resample(
+            np.ones(n_units, dtype=np.float64),
+            u_p,
+            v_p,
+            c_p_f,
+            m_u_f,
+            safe_m_u,
+            m_scale,
+            valid_u,
+            n_units,
+            n_values,
+            dtype_dt,
+        )
+    for start in range(0, n_resamples, batch_size):
+        end = min(start + batch_size, n_resamples)
+        w_batch_f = rng.multinomial(n_units, p_units, size=end - start).astype(np.float64, copy=False)
+        for i in range(end - start):
+            a_val, r_val = _eval_ordinal_float_resample(
+                w_batch_f[i], u_p, v_p, c_p_f, m_u_f, safe_m_u, m_scale, valid_u, n_units, n_values, dtype_dt
+            )
+            alpha_star[start + i] = a_val
+            if method == "bca" and np.isfinite(a_val) and r_val > obs_ratio_f:
+                n_below += 1
+    alpha_jack = None
+    if method == "bca":
+        alpha_jack = np.empty(n_units, dtype=np.float64)
+        w_jf = np.ones(n_units, dtype=np.float64)
+        f64_dt = np.dtype(np.float64)
+        for u in range(n_units):
+            w_jf[u] = 0.0
+            alpha_jack[u], _ = _eval_ordinal_float_resample(
+                w_jf, u_p, v_p, c_p_f, m_u_f, safe_m_u, m_scale, valid_u, n_units, n_values, f64_dt
+            )
+            w_jf[u] = 1.0
+    return alpha_star, n_below, alpha_jack, m_u_f
+
+
 def _resolve_matrix_free_bootstrap_kind(
     domain: npt.NDArray,
     raw_vc: npt.NDArray[np.int_] | None,
     level_of_measurement: LevelOfMeasurement,
     dtype_dt: np.dtype,
-    has_ref: bool,
     random_coincidences: Any,
 ) -> tuple[str, tuple[float, int | None] | None] | None:
     """Return (kind, circ_u) if eligible for matrix-free bootstrap_ci, else None."""
@@ -4307,8 +4924,6 @@ def _resolve_matrix_free_bootstrap_kind(
     if kind_info is None:
         return None
     kind, param = kind_info
-    if kind == "nominal" or (kind == "ordinal" and not has_ref):
-        return None
     if raw_vc is not None and _domain_has_duplicates(domain):
         return None
     if kind == "interval":
@@ -4343,9 +4958,7 @@ def _try_bootstrap_ci_matrix_free(
     """Compute bootstrap_ci without (N, V) or (V, V) matrices for eligible metrics, or return None."""
     has_ref = all_rel_arr is not None or all_value_counts is not None
     domain = obs_sparse.domain
-    resolved = _resolve_matrix_free_bootstrap_kind(
-        domain, raw_vc, level_of_measurement, dtype_dt, has_ref, random_coincidences
-    )
+    resolved = _resolve_matrix_free_bootstrap_kind(domain, raw_vc, level_of_measurement, dtype_dt, random_coincidences)
     if resolved is None:
         return None
     kind, circ_u = resolved
@@ -4363,20 +4976,28 @@ def _try_bootstrap_ci_matrix_free(
     ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts) if has_ref else None
     rng = _get_rng(random_state)
 
-    if kind == "interval":
+    if kind == "nominal":
+        alpha_star, n_below, alpha_jack, den_u = _bootstrap_nominal_sparse(
+            obs_sparse, has_ref, obs_res, dtype_dt, n_resamples, method, rng
+        )
+    elif kind == "interval":
         y_domain, d_mult, exact_int_z = _interval_y_and_exact_z(domain, dtype_dt)
         alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
             obs_sparse, ref_sparse, y_domain, d_mult, exact_int_z, obs_res, dtype_dt, n_resamples, method, rng
         )
     elif kind == "ordinal":
-        assert ref_sparse is not None
-        _, v_r, c_r, m_r, _ = _sparse_pairable(ref_sparse)
-        n_v_e_int, n_v_e_f64, _, _ = _sparse_marginals(v_r, c_r, len(domain), m_r)
-        y_domain = np.cumsum(n_v_e_f64) - 0.5 * n_v_e_f64
-        exact_two_r = (2 * np.cumsum(n_v_e_int) - n_v_e_int).astype(np.int64) if n_v_e_int is not None else None
-        alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
-            obs_sparse, ref_sparse, y_domain, 2, exact_two_r, obs_res, dtype_dt, n_resamples, method, rng
-        )
+        if ref_sparse is not None:
+            _, v_r, c_r, m_r, _ = _sparse_pairable(ref_sparse)
+            n_v_e_int, n_v_e_f64, _, _ = _sparse_marginals(v_r, c_r, len(domain), m_r)
+            y_domain = np.cumsum(n_v_e_f64) - 0.5 * n_v_e_f64
+            exact_two_r = (2 * np.cumsum(n_v_e_int) - n_v_e_int).astype(np.int64) if n_v_e_int is not None else None
+            alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
+                obs_sparse, ref_sparse, y_domain, 2, exact_two_r, obs_res, dtype_dt, n_resamples, method, rng
+            )
+        else:
+            alpha_star, n_below, alpha_jack, den_u = _bootstrap_ordinal_sparse(
+                obs_sparse, dtype_dt, n_resamples, method, rng
+            )
     else:
         assert circ_u is not None
         u_f, u_int = circ_u

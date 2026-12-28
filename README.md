@@ -160,7 +160,7 @@ See `example.py` and function docstrings for additional examples and options.
 
 ## Caveats
 
-For `"nominal"`, `"ordinal"`, `"interval"`, and `"circular"` measurements (including `circular_metric(...)`), `alpha()` uses exact matrix-free `O(N * M)` algorithms and handles large continuous or high-cardinality domains without allocating a `V x V` matrix. For `"ratio"`, `"bipolar"`/`"polar"`, `"jaccard"`, `"masi"`, `random_coincidences`, custom distance metrics, and `bootstrap_ci()`, `V` should remain moderate because a `V x V` distance matrix is materialized.
+For `"nominal"`, `"ordinal"`, `"interval"`, and `"circular"` measurements (including `circular_metric(...)`), both `alpha()` and `bootstrap_ci()` use exact matrix-free algorithms and handle large continuous or high-cardinality domains without allocating `N x V` or `V x V` matrices. For `"ratio"`, `"bipolar"`/`"polar"`, `"jaccard"`, `"masi"`, `random_coincidences`, and custom distance metrics, `V` should remain moderate because a `V x V` distance matrix is materialized.
 
 ## Citing
 
