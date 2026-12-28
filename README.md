@@ -80,6 +80,21 @@ value_counts, value_domain = krippendorff.table_to_value_counts(
 )
 ```
 
+### Multi-Label / Set-Valued Annotations (`"jaccard"` and `"masi"`)
+
+When each coder assigns a set of labels (`set` or `frozenset`) to each unit (with `set()` for an explicitly empty label set and `None` / `np.nan` / `pd.NA` for missing ratings), use `level_of_measurement="jaccard"` or `level_of_measurement="masi"` (Passonneau, 2006):
+
+```python
+import krippendorff
+
+ratings = [
+    [{"politics", "economy"}, {"sports"}, None],
+    [{"politics"}, {"sports"}, {"economy", "sports"}],
+]
+print("Jaccard alpha:", krippendorff.alpha(ratings, level_of_measurement="jaccard"))
+print("MASI alpha:", krippendorff.alpha(ratings, level_of_measurement="masi"))
+```
+
 ### Bootstrap Confidence Intervals and Significance Testing
 
 Compute bootstrap confidence intervals, standard errors, and Krippendorff's $q$-value ($P(\alpha^* < \alpha_{\text{min}})$) with high-speed vectorized resampling:
