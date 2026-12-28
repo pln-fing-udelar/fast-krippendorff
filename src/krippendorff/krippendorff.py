@@ -2196,37 +2196,6 @@ def _prepare_sparse_data_and_domain(  # noqa: C901
     return obs_sparse, all_rel_arr, raw_vc
 
 
-def _prepare_data_and_domain(
-    reliability_data: Any = None,
-    value_counts: Any = None,
-    value_domain: Any = None,
-    level_of_measurement: LevelOfMeasurement = "interval",
-    all_reliability_data: Any = None,
-    all_value_counts: Any = None,
-    random_coincidences: Any = None,
-    coders_axis: CodersAxis = "rows",
-    coder_col: Any = _DEFAULT_COL,
-    unit_col: Any = _DEFAULT_COL,
-    value_col: Any = _DEFAULT_COL,
-) -> tuple[npt.NDArray[np.int_], npt.NDArray, npt.NDArray | None]:
-    """Validate and prepare dense value_counts and value_domain from raw data inputs."""
-    obs_sparse, all_rel_arr, raw_vc = _prepare_sparse_data_and_domain(
-        reliability_data=reliability_data,
-        value_counts=value_counts,
-        value_domain=value_domain,
-        level_of_measurement=level_of_measurement,
-        all_reliability_data=all_reliability_data,
-        all_value_counts=all_value_counts,
-        random_coincidences=random_coincidences,
-        coders_axis=coders_axis,
-        coder_col=coder_col,
-        unit_col=unit_col,
-        value_col=value_col,
-    )
-    res_counts = raw_vc if raw_vc is not None else _sparse_to_value_counts(obs_sparse)
-    return res_counts, obs_sparse.domain, all_rel_arr
-
-
 def _compute_expected_coincidences(
     value_domain: npt.NDArray,
     n_v: npt.NDArray,
@@ -3141,47 +3110,34 @@ def _is_metric_marginal_dependent(metric_spec: LevelOfMeasurement) -> bool:
     return True
 
 
-def _compute_bca_interval(
-    valid_alphas: npt.NDArray[np.floating],
-    n_below: int,
-    confidence_level: float,
+def _compute_dense_jackknife(
     num_u: npt.NDArray | None,
     den_u: npt.NDArray,
-    nv_matrix: npt.NDArray,
+    nv_matrix: npt.NDArray | None,
     d: npt.NDArray | None,
     de_fixed: float | np.floating | None,
-    fallback_pct: tuple[float, float],
-    domain: npt.NDArray | None = None,
-    distance_metric: DistanceMetric | None = None,
-    counts: npt.NDArray | None = None,
-    weights: npt.NDArray | None = None,
-    dtype: np.dtype = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
-    is_marginal_dependent: bool = False,
-) -> tuple[float, float]:
-    """Compute Bias-Corrected and Accelerated (BCa) bootstrap confidence interval."""
+    domain: npt.NDArray | None,
+    distance_metric: DistanceMetric | None,
+    counts: npt.NDArray | None,
+    weights: npt.NDArray | None,
+    dtype: np.dtype,
+    is_marginal_dependent: bool,
+) -> npt.NDArray:
+    """Compute leave-one-out jackknife alpha estimates for the dense bootstrap path."""
     n_units = len(den_u)
-    if n_units < 3 or len(valid_alphas) < 3:
-        warnings.warn(
-            "BCa bootstrap interval requires at least 3 units and 3 valid replicates; "
-            "falling back to percentile interval.",
-            UserWarning,
-            stacklevel=3,
-        )
-        return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
-
-    n_boot = len(valid_alphas)
-    prop = n_below / n_boot
-    prop = min(max(prop, 1.0 / (2.0 * n_boot)), 1.0 - 1.0 / (2.0 * n_boot))
-    z0 = _norm_ppf(prop)
-
-    # Compute jackknife leave-one-out totals in linear memory without constructing an (N x N) matrix
     total_den = float(np.sum(den_u))
     n_j = total_den - den_u
     valid_j = n_j > 1
     safe_nj = np.maximum(n_j, 2)
 
     if is_marginal_dependent:
-        assert counts is not None and weights is not None and domain is not None and distance_metric is not None
+        assert (
+            counts is not None
+            and weights is not None
+            and domain is not None
+            and distance_metric is not None
+            and nv_matrix is not None
+        )
         v_len = counts.shape[1]
         diag_idx = np.arange(v_len)
         o_total = counts.T @ weights
@@ -3207,36 +3163,88 @@ def _compute_bca_interval(
                 continue
             dou = (ou * du).sum() / nu
             alpha_jack[u] = 1.0 - dou / deu
-    elif de_fixed is not None:
+        return alpha_jack
+    if de_fixed is not None:
         assert num_u is not None
         total_num = float(np.sum(num_u))
         num_j = total_num - num_u
         do_j = np.where(valid_j, num_j / safe_nj, np.nan)
-        alpha_jack = np.where(valid_j, 1.0 - do_j / de_fixed, np.nan)
-    else:
-        assert num_u is not None and d is not None
-        total_num = float(np.sum(num_u))
-        num_j = total_num - num_u
-        total_nv = np.sum(nv_matrix, axis=0)
-        nv_j = total_nv - nv_matrix
-        do_j = np.where(valid_j, num_j / safe_nj, np.nan)
-        calc_dt = np.result_type(dtype, np.float64)
-        nv_j_calc = nv_j.astype(calc_dt, copy=False)
-        d_calc = d.astype(calc_dt, copy=False)
-        safe_nj_calc = safe_nj.astype(calc_dt, copy=False)
-        quad_j = np.sum((nv_j_calc @ d_calc) * nv_j_calc, axis=1)
-        diag_j = nv_j_calc @ np.diag(d_calc)
-        de_j = np.where(valid_j, (quad_j - diag_j) / (safe_nj_calc * (safe_nj_calc - 1)), 0.0)
-        valid_mask_j = valid_j & (de_j > 0.0)
-        safe_de_min = float(np.finfo(dtype).tiny)
-        alpha_jack = np.where(valid_mask_j, 1.0 - do_j / np.maximum(de_j, safe_de_min), np.nan)
+        return np.where(valid_j, 1.0 - do_j / de_fixed, np.nan)
+
+    assert num_u is not None and d is not None and nv_matrix is not None
+    total_num = float(np.sum(num_u))
+    num_j = total_num - num_u
+    total_nv = np.sum(nv_matrix, axis=0)
+    nv_j = total_nv - nv_matrix
+    do_j = np.where(valid_j, num_j / safe_nj, np.nan)
+    calc_dt = np.result_type(dtype, np.float64)
+    nv_j_calc = nv_j.astype(calc_dt, copy=False)
+    d_calc = d.astype(calc_dt, copy=False)
+    safe_nj_calc = safe_nj.astype(calc_dt, copy=False)
+    quad_j = np.sum((nv_j_calc @ d_calc) * nv_j_calc, axis=1)
+    diag_j = nv_j_calc @ np.diag(d_calc)
+    de_j = np.where(valid_j, (quad_j - diag_j) / (safe_nj_calc * (safe_nj_calc - 1)), 0.0)
+    valid_mask_j = valid_j & (de_j > 0.0)
+    safe_de_min = float(np.finfo(dtype).tiny)
+    return np.where(valid_mask_j, 1.0 - do_j / np.maximum(de_j, safe_de_min), np.nan)
+
+
+def _compute_bca_interval(
+    valid_alphas: npt.NDArray[np.floating],
+    n_below: int,
+    confidence_level: float,
+    num_u: npt.NDArray | None,
+    den_u: npt.NDArray,
+    nv_matrix: npt.NDArray | None,
+    d: npt.NDArray | None,
+    de_fixed: float | np.floating | None,
+    fallback_pct: tuple[float, float],
+    domain: npt.NDArray | None = None,
+    distance_metric: DistanceMetric | None = None,
+    counts: npt.NDArray | None = None,
+    weights: npt.NDArray | None = None,
+    dtype: np.dtype = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+    is_marginal_dependent: bool = False,
+    alpha_jack: npt.NDArray | None = None,
+    warn_stacklevel: int = 3,
+) -> tuple[float, float]:
+    """Compute Bias-Corrected and Accelerated (BCa) bootstrap confidence interval."""
+    n_units = len(den_u)
+    if n_units < 3 or len(valid_alphas) < 3:
+        warnings.warn(
+            "BCa bootstrap interval requires at least 3 units and 3 valid replicates; "
+            "falling back to percentile interval.",
+            UserWarning,
+            stacklevel=warn_stacklevel,
+        )
+        return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
+
+    n_boot = len(valid_alphas)
+    prop = n_below / n_boot
+    prop = min(max(prop, 1.0 / (2.0 * n_boot)), 1.0 - 1.0 / (2.0 * n_boot))
+    z0 = _norm_ppf(prop)
+
+    if alpha_jack is None:
+        alpha_jack = _compute_dense_jackknife(
+            num_u=num_u,
+            den_u=den_u,
+            nv_matrix=nv_matrix,
+            d=d,
+            de_fixed=de_fixed,
+            domain=domain,
+            distance_metric=distance_metric,
+            counts=counts,
+            weights=weights,
+            dtype=dtype,
+            is_marginal_dependent=is_marginal_dependent,
+        )
 
     if not np.all(np.isfinite(alpha_jack)):
         warnings.warn(
             "BCa jackknife acceleration could not be computed (one or more leave-one-out estimates were undefined); "
             "falling back to percentile interval.",
             UserWarning,
-            stacklevel=3,
+            stacklevel=warn_stacklevel,
         )
         return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
 
@@ -3256,7 +3264,7 @@ def _compute_bca_interval(
         warnings.warn(
             "BCa acceleration denominator was zero; falling back to percentile interval.",
             UserWarning,
-            stacklevel=3,
+            stacklevel=warn_stacklevel,
         )
         return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
 
@@ -3270,7 +3278,7 @@ def _compute_bca_interval(
         warnings.warn(
             "BCa adjusted quantiles were degenerate; falling back to percentile interval.",
             UserWarning,
-            stacklevel=3,
+            stacklevel=warn_stacklevel,
         )
         return float(np.percentile(valid_alphas, fallback_pct[0])), float(np.percentile(valid_alphas, fallback_pct[1]))
 
@@ -3555,6 +3563,842 @@ def _eval_marginal_dep_resample(
     return dtype_dt.type(1.0) - ratio, ratio
 
 
+def _finalize_bootstrap_result(
+    observed_alpha: float | np.floating,
+    alpha_star: npt.NDArray,
+    n_below: int,
+    confidence_level: float,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    alternative_threshold: float | np.floating | np.integer | None,
+    return_distribution: bool,
+    den_u: npt.NDArray,
+    *,
+    alpha_jack: npt.NDArray | None = None,
+    num_u: npt.NDArray | None = None,
+    nv_matrix: npt.NDArray | None = None,
+    d: npt.NDArray | None = None,
+    de_fixed: float | np.floating | None = None,
+    domain: npt.NDArray | None = None,
+    distance_metric: DistanceMetric | None = None,
+    counts: npt.NDArray | None = None,
+    weights: npt.NDArray | None = None,
+    dtype_dt: np.dtype = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+    is_marginal_dep: bool = False,
+    warn_stacklevel: int = 3,
+) -> BootstrapResult:
+    """Validate bootstrap replicates and assemble the final BootstrapResult."""
+    n_resamples = len(alpha_star)
+    valid_alphas = alpha_star[np.isfinite(alpha_star)]
+    n_invalid = n_resamples - len(valid_alphas)
+    if len(valid_alphas) < 2:
+        raise ValueError(
+            "Fewer than 2 valid bootstrap resamples could be estimated "
+            "(resamples had zero expected disagreement or fewer than 2 pairable ratings)."
+        )
+    if n_invalid > 0:
+        warnings.warn(
+            f"{n_invalid} of {n_resamples} bootstrap resamples had zero expected disagreement "
+            "or fewer than 2 pairable ratings, and were omitted from confidence interval estimation.",
+            UserWarning,
+            stacklevel=warn_stacklevel,
+        )
+
+    se = float(np.std(valid_alphas, ddof=1))
+    alpha_low_pct = 100.0 * (1.0 - confidence_level) / 2.0
+    alpha_high_pct = 100.0 - alpha_low_pct
+
+    if method == "percentile":
+        ci_low = float(np.percentile(valid_alphas, alpha_low_pct))
+        ci_high = float(np.percentile(valid_alphas, alpha_high_pct))
+    elif method == "basic":
+        ci_low = float(2.0 * observed_alpha - np.percentile(valid_alphas, alpha_high_pct))
+        ci_high = float(2.0 * observed_alpha - np.percentile(valid_alphas, alpha_low_pct))
+    elif method == "normal":
+        z = -_norm_ppf((1.0 - confidence_level) / 2.0)
+        ci_low = float(observed_alpha - z * se)
+        ci_high = float(observed_alpha + z * se)
+    else:
+        ci_low, ci_high = _compute_bca_interval(
+            valid_alphas=valid_alphas,
+            n_below=n_below,
+            confidence_level=confidence_level,
+            num_u=num_u,
+            den_u=den_u,
+            nv_matrix=nv_matrix,
+            d=d,
+            de_fixed=de_fixed,
+            fallback_pct=(alpha_low_pct, alpha_high_pct),
+            domain=domain,
+            distance_metric=distance_metric,
+            counts=counts,
+            weights=weights,
+            dtype=dtype_dt,
+            is_marginal_dependent=is_marginal_dep,
+            alpha_jack=alpha_jack,
+            warn_stacklevel=warn_stacklevel + 1,
+        )
+
+    q_val = float(np.mean(valid_alphas < alternative_threshold)) if alternative_threshold is not None else None
+    return BootstrapResult(
+        alpha=float(observed_alpha),
+        confidence_interval=(ci_low, ci_high),
+        standard_error=se,
+        q_value=q_val,
+        resamples=alpha_star if return_distribution else None,
+    )
+
+
+def _sparse_unit_entries(
+    obs: _SparseRatings,
+) -> tuple[
+    npt.NDArray[np.intp],
+    npt.NDArray[np.intp],
+    npt.NDArray[np.int_] | None,
+    npt.NDArray[np.int_],
+    npt.NDArray[np.bool_],
+]:
+    """Return pairable sparse entries indexed by original unit IDs 0..N-1 alongside per-unit totals."""
+    if obs.counts is None:
+        m_u = np.bincount(obs.unit_ids, minlength=obs.n_units).astype(np.int_, copy=False)
+    else:
+        m_u = np.zeros(obs.n_units, dtype=np.int_)
+        np.add.at(m_u, obs.unit_ids, obs.counts)
+    valid_u = m_u >= 2
+    mask = valid_u[obs.unit_ids]
+    u_p = obs.unit_ids[mask]
+    v_p = obs.val_codes[mask]
+    c_p = obs.counts[mask] if obs.counts is not None else None
+    return u_p, v_p, c_p, m_u, valid_u
+
+
+def _sparse_unit_minmax(
+    u_p: npt.NDArray[np.intp],
+    v_p: npt.NDArray[np.intp],
+    val_dom: npt.NDArray[np.float64],
+    n_units: int,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Compute per-unit (min, max) of val_dom[v_p] in O(nnz) time and O(N) memory."""
+    vals = val_dom[v_p]
+    u_min = np.full(n_units, np.inf, dtype=np.float64)
+    u_max = np.full(n_units, -np.inf, dtype=np.float64)
+    np.minimum.at(u_min, u_p, vals)
+    np.maximum.at(u_max, u_p, vals)
+    return u_min, u_max
+
+
+class _Exact1DBootstrapSpec(NamedTuple):
+    """Precomputed exact integer-scaled rank-2 unit statistics for matrix-free 1D bootstrap."""
+
+    dtype: np.dtype
+    scale_l: int
+    d_scale: int
+    constant_n: bool
+    unit_mat: npt.NDArray
+    obs_numer_int: int
+    obs_denom_int: int
+    obs_ratio: Any
+    exact_refine: bool
+    alpha_exact: bool
+
+
+def _prepare_exact_1d_bootstrap_spec(
+    u_p: npt.NDArray[np.intp],
+    v_p: npt.NDArray[np.intp],
+    c_p: npt.NDArray[np.int_] | None,
+    m_u: npt.NDArray[np.int_],
+    valid_u: npt.NDArray[np.bool_],
+    exact_int_z: npt.NDArray[np.int64],
+    d_mult: int,
+    has_ref: bool,
+    spec_dt: np.dtype,
+) -> _Exact1DBootstrapSpec | None:
+    """Build exact integer-scaled rank-2 bootstrap terms if worst-case resamples stay exact in spec_dt."""
+    n_units = len(m_u)
+    z = exact_int_z - np.min(exact_int_z)
+    z_max = int(np.max(z))
+    valid_idx = np.flatnonzero(valid_u)
+    max_m = int(np.max(m_u[valid_idx]))
+    max_n = n_units * max_m
+    max_exact = _max_exact_int(spec_dt)
+    d_scale = d_mult * d_mult
+
+    if (
+        max_n > max_exact
+        or max_m * z_max * z_max > (1 << 60)
+        or 2 * max_m * max_m * z_max * z_max > (1 << 62)
+        or max_n * z_max * z_max > max_exact
+    ):
+        return None
+    max_denom_e = 2 * max_n * max_n * z_max * z_max
+    if not has_ref and max_denom_e > max_exact:
+        return None
+    scale_l = _bounded_lcm(m_u[valid_idx] - 1, max_exact)
+    if scale_l is None:
+        return None
+
+    z_obs = z[v_p]
+    s1_u_int = np.zeros(n_units, dtype=np.int64)
+    s2_u_int = np.zeros(n_units, dtype=np.int64)
+    if c_p is None:
+        np.add.at(s1_u_int, u_p, z_obs)
+        np.add.at(s2_u_int, u_p, z_obs * z_obs)
+    else:
+        np.add.at(s1_u_int, u_p, c_p * z_obs)
+        np.add.at(s2_u_int, u_p, c_p * z_obs * z_obs)
+
+    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
+    num_u_raw_int = 2 * (den_u_int * s2_u_int - s1_u_int * s1_u_int)
+    scale_arr_int = np.zeros(n_units, dtype=np.int64)
+    scale_arr_int[valid_idx] = scale_l // (m_u[valid_idx] - 1)
+    max_num_u_l = max(int(num_u_raw_int[u]) * int(scale_arr_int[u]) for u in valid_idx)
+    max_num_l = n_units * max_num_u_l
+
+    constant_n = bool(np.all(m_u == m_u[0]))
+    if has_ref:
+        max_ratio_num = max_num_l
+        max_ratio_den = max_n
+    elif constant_n:
+        max_ratio_num = max_num_l
+        max_ratio_den = max_denom_e
+    else:
+        max_ratio_num = max_num_l * (max_n - 1)
+        max_ratio_den = max_denom_e
+
+    if max_ratio_num > max_exact or max_ratio_den > max_exact:
+        return None
+
+    num_u_scaled = num_u_raw_int.astype(spec_dt) * scale_arr_int.astype(spec_dt)
+    unit_mat = np.column_stack(
+        [den_u_int.astype(spec_dt), num_u_scaled, s1_u_int.astype(spec_dt), s2_u_int.astype(spec_dt)]
+    )
+
+    obs_num_l = int(np.sum(num_u_scaled))
+    obs_n = int(np.sum(den_u_int))
+    if has_ref:
+        obs_numer_int = obs_num_l
+        obs_denom_int = obs_n
+    else:
+        obs_s1 = int(np.sum(s1_u_int))
+        obs_s2 = int(np.sum(s2_u_int))
+        obs_denom_int = 2 * (obs_n * obs_s2 - obs_s1 * obs_s1)
+        obs_numer_int = obs_num_l if constant_n else obs_num_l * (obs_n - 1)
+
+    obs_ratio = spec_dt.type(obs_numer_int) / spec_dt.type(obs_denom_int)
+    exact_refine = max_ratio_num * obs_denom_int >= max_exact // 2 or obs_numer_int * max_ratio_den >= max_exact // 2
+    alpha_exact = (
+        scale_l * d_scale * max_n <= max_exact
+        if has_ref
+        else (max_num_l * (max_n - 1) <= max_exact and scale_l * max_denom_e <= max_exact)
+    )
+    return _Exact1DBootstrapSpec(
+        dtype=spec_dt,
+        scale_l=scale_l,
+        d_scale=d_scale,
+        constant_n=constant_n,
+        unit_mat=unit_mat,
+        obs_numer_int=obs_numer_int,
+        obs_denom_int=obs_denom_int,
+        obs_ratio=obs_ratio,
+        exact_refine=exact_refine,
+        alpha_exact=alpha_exact,
+    )
+
+
+def _eval_exact_1d_stats(
+    stats: npt.NDArray,
+    spec: _Exact1DBootstrapSpec,
+    de_fixed: float | np.floating | None,
+    safe_de_min: Any,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray | None]:
+    """Evaluate exact integer 1D bootstrap alphas from stats = W @ spec.unit_mat."""
+    dt = spec.dtype
+    n_star = stats[:, 0]
+    num_star_l = stats[:, 1]
+    valid_n = n_star > 1
+    safe_n = np.maximum(n_star, 2)
+    if de_fixed is not None:
+        denom_scale = dt.type(spec.scale_l * spec.d_scale)
+        do_star = np.where(valid_n, num_star_l / (safe_n * denom_scale), np.nan)
+        alpha_batch = np.where(valid_n, dt.type(1.0) - do_star / de_fixed, np.nan)
+        return alpha_batch, num_star_l, n_star, None
+    s1_star = stats[:, 2]
+    s2_star = stats[:, 3]
+    e_denom = dt.type(2.0) * (n_star * s2_star - s1_star * s1_star)
+    ratio_num = num_star_l * (safe_n - 1)
+    ratio_den = e_denom * dt.type(spec.scale_l)
+    valid_mask = valid_n & (ratio_den > 0.0)
+    alpha_batch = np.where(valid_mask, dt.type(1.0) - ratio_num / np.maximum(ratio_den, safe_de_min), np.nan)
+    return alpha_batch, num_star_l, n_star, e_denom
+
+
+def _count_exact_1d_below(
+    w_batch: npt.NDArray,
+    valid_batch: npt.NDArray[np.bool_],
+    num_star_l: npt.NDArray | None,
+    n_star: npt.NDArray | None,
+    e_denom: npt.NDArray | None,
+    has_ref: bool,
+    rank_spec: _Exact1DBootstrapSpec,
+) -> int:
+    """Count valid resamples whose exact rational 1D alpha is strictly below observed alpha."""
+    if num_star_l is None or n_star is None:
+        stats = w_batch.astype(rank_spec.dtype, copy=False) @ rank_spec.unit_mat
+        r_n = stats[:, 0]
+        r_num_l = stats[:, 1]
+        r_e_denom = None if has_ref else rank_spec.dtype.type(2.0) * (r_n * stats[:, 3] - stats[:, 2] * stats[:, 2])
+    else:
+        r_n = n_star
+        r_num_l = num_star_l
+        r_e_denom = e_denom
+
+    if has_ref:
+        numer = r_num_l
+        denom = r_n
+    else:
+        assert r_e_denom is not None
+        numer = r_num_l if rank_spec.constant_n else r_num_l * (r_n - 1)
+        denom = r_e_denom
+
+    ratios = np.divide(numer, denom, out=np.zeros_like(denom), where=denom > 0)
+    count = int(np.count_nonzero(valid_batch & (ratios > rank_spec.obs_ratio)))
+    if rank_spec.exact_refine:
+        for idx in np.flatnonzero(valid_batch & (denom > 0) & (ratios == rank_spec.obs_ratio)):
+            if int(numer[idx]) * rank_spec.obs_denom_int > rank_spec.obs_numer_int * int(denom[idx]):
+                count += 1
+    return count
+
+
+def _refine_1d_ss_e(
+    ss_e: npt.NDArray[np.float64],
+    s2_star: npt.NDArray[np.float64],
+    num_star: npt.NDArray[np.float64],
+    valid_n: npt.NDArray[np.bool_],
+    w_batch: npt.NDArray | None,
+    valid_u: npt.NDArray[np.bool_],
+    m_u_f: npt.NDArray[np.float64],
+    mean_u: npt.NDArray[np.float64],
+    ss_u: npt.NDArray[np.float64],
+    u_min: npt.NDArray[np.float64],
+    u_max: npt.NDArray[np.float64],
+) -> None:
+    """Resolve constant resamples and cancellation in 1D ss_e via parallel-axis decomposition."""
+    suspect = np.flatnonzero(valid_n & ((num_star == 0.0) | (ss_e <= 1e-12 * s2_star)))
+    for idx in suspect:
+        if w_batch is None:
+            active = valid_u.copy()
+            active[idx] = False
+            w_act = np.ones(int(np.count_nonzero(active)), dtype=np.float64)
+        else:
+            w_row = w_batch[idx]
+            active = (w_row > 0) & valid_u
+            w_act = w_row[active].astype(np.float64, copy=False)
+        if float(np.min(u_min[active])) == float(np.max(u_max[active])):
+            ss_e[idx] = 0.0
+        else:
+            w_m = w_act * m_u_f[active]
+            d_u = mean_u[active] - mean_u[active][0]
+            d_bar = float(np.sum(w_m * d_u)) / float(np.sum(w_m))
+            ss_e[idx] = float(np.sum(w_act * ss_u[active]) + np.sum(w_m * (d_u - d_bar) ** 2))
+
+
+def _refine_2d_ss_e(
+    ss_e: npt.NDArray[np.float64],
+    r2_star: npt.NDArray[np.float64],
+    num_star: npt.NDArray[np.float64],
+    valid_n: npt.NDArray[np.bool_],
+    w_batch: npt.NDArray | None,
+    valid_u: npt.NDArray[np.bool_],
+    m_u_f: npt.NDArray[np.float64],
+    mean_p_u: npt.NDArray[np.float64],
+    mean_q_u: npt.NDArray[np.float64],
+    ss_pq_u: npt.NDArray[np.float64],
+    u_rem_min: npt.NDArray[np.float64],
+    u_rem_max: npt.NDArray[np.float64],
+) -> None:
+    """Resolve constant-mod-U resamples and cancellation in 2D circular ss_e via parallel-axis decomposition."""
+    suspect = np.flatnonzero(valid_n & ((num_star == 0.0) | (ss_e <= 1e-12 * r2_star)))
+    for idx in suspect:
+        if w_batch is None:
+            active = valid_u.copy()
+            active[idx] = False
+            w_act = np.ones(int(np.count_nonzero(active)), dtype=np.float64)
+        else:
+            w_row = w_batch[idx]
+            active = (w_row > 0) & valid_u
+            w_act = w_row[active].astype(np.float64, copy=False)
+        if float(np.min(u_rem_min[active])) == float(np.max(u_rem_max[active])):
+            ss_e[idx] = 0.0
+        else:
+            w_m = w_act * m_u_f[active]
+            n_act = float(np.sum(w_m))
+            dp = mean_p_u[active] - mean_p_u[active][0]
+            dq = mean_q_u[active] - mean_q_u[active][0]
+            dp_bar = float(np.sum(w_m * dp)) / n_act
+            dq_bar = float(np.sum(w_m * dq)) / n_act
+            ss_e[idx] = float(np.sum(w_act * ss_pq_u[active]) + np.sum(w_m * ((dp - dp_bar) ** 2 + (dq - dq_bar) ** 2)))
+
+
+def _eval_float_1d_stats(
+    stats: npt.NDArray[np.float64],
+    w_batch: npt.NDArray | None,
+    de_fixed_scaled: float | None,
+    valid_u: npt.NDArray[np.bool_],
+    m_u_f: npt.NDArray[np.float64],
+    mean_u: npt.NDArray[np.float64],
+    ss_u: npt.NDArray[np.float64],
+    u_min: npt.NDArray[np.float64],
+    u_max: npt.NDArray[np.float64],
+    out_dtype: np.dtype,
+) -> npt.NDArray:
+    """Evaluate float64 1D squared bootstrap/jackknife alphas from stats = W @ U."""
+    n_star = stats[:, 0]
+    num_star = stats[:, 1]
+    valid_n = n_star > 1.0
+    safe_n = np.maximum(n_star, 2.0)
+    do_star = np.where(valid_n, num_star / safe_n, np.nan)
+    if de_fixed_scaled is not None:
+        return np.where(valid_n, out_dtype.type(1.0) - (do_star / de_fixed_scaled).astype(out_dtype), np.nan)
+    s1_star = stats[:, 2]
+    s2_star = stats[:, 3]
+    ss_e = np.where(valid_n, s2_star - (s1_star * s1_star) / safe_n, 0.0)
+    _refine_1d_ss_e(ss_e, s2_star, num_star, valid_n, w_batch, valid_u, m_u_f, mean_u, ss_u, u_min, u_max)
+    de_star = np.where(valid_n, (2.0 * ss_e) / (safe_n - 1.0), 0.0)
+    valid_mask = valid_n & (de_star > 0.0)
+    tiny = float(np.finfo(np.float64).tiny)
+    ratios = np.where(valid_mask, do_star / np.maximum(de_star, tiny), np.nan)
+    return np.where(valid_mask, out_dtype.type(1.0) - ratios.astype(out_dtype), np.nan)
+
+
+def _run_exact_1d_bootstrap(
+    alpha_spec: _Exact1DBootstrapSpec,
+    rank_spec: _Exact1DBootstrapSpec | None,
+    de_fixed: float | np.floating | None,
+    dtype_dt: np.dtype,
+    n_units: int,
+    n_resamples: int,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
+    """Run exact integer-scaled rank-2 1D bootstrap resamples and optional BCa jackknife."""
+    has_ref = de_fixed is not None
+    safe_de_min = dtype_dt.type(np.finfo(dtype_dt).tiny)
+    p_units = [1.0 / n_units] * n_units
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    alpha_star = np.empty(n_resamples, dtype=dtype_dt)
+    n_below = 0
+
+    for start in range(0, n_resamples, batch_size):
+        end = min(start + batch_size, n_resamples)
+        w_batch = rng.multinomial(n_units, p_units, size=end - start)
+        stats = w_batch.astype(dtype_dt, copy=False) @ alpha_spec.unit_mat
+        alpha_batch, num_l, n_s, e_d = _eval_exact_1d_stats(stats, alpha_spec, de_fixed, safe_de_min)
+        alpha_star[start:end] = alpha_batch
+        if rank_spec is not None:
+            same_dt = rank_spec.dtype == dtype_dt
+            n_below += _count_exact_1d_below(
+                w_batch,
+                np.isfinite(alpha_batch),
+                num_l if same_dt else None,
+                n_s if same_dt else None,
+                e_d if same_dt else None,
+                has_ref,
+                rank_spec,
+            )
+    alpha_jack: npt.NDArray | None = None
+    if method == "bca":
+        j_stats = np.sum(alpha_spec.unit_mat, axis=0) - alpha_spec.unit_mat
+        alpha_jack, _, _, _ = _eval_exact_1d_stats(j_stats, alpha_spec, de_fixed, safe_de_min)
+    return alpha_star, n_below, alpha_jack, alpha_spec.unit_mat[:, 0]
+
+
+def _bootstrap_1d_squared_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    y_domain: npt.NDArray[np.float64],
+    d_mult: int,
+    exact_int_z: npt.NDArray[np.int64] | None,
+    obs_res: AlphaResult[Any],
+    dtype_dt: np.dtype,
+    n_resamples: int,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
+    """Matrix-free O(B*N) bootstrap engine for 1D squared metrics (interval & fixed-ref ordinal)."""
+    n_units = obs.n_units
+    n_values = len(obs.domain)
+    u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
+    has_ref = ref is not None
+    de_fixed = obs_res.d_e if has_ref else None
+
+    alpha_spec: _Exact1DBootstrapSpec | None = None
+    rank_spec: _Exact1DBootstrapSpec | None = None
+    if exact_int_z is not None:
+        alpha_spec = _prepare_exact_1d_bootstrap_spec(
+            u_p, v_p, c_p, m_u, valid_u, exact_int_z, d_mult, has_ref, dtype_dt
+        )
+        if method == "bca":
+            rank_dt = np.result_type(dtype_dt, np.float64)
+            rank_spec = (
+                alpha_spec
+                if rank_dt == dtype_dt
+                else _prepare_exact_1d_bootstrap_spec(
+                    u_p, v_p, c_p, m_u, valid_u, exact_int_z, d_mult, has_ref, rank_dt
+                )
+            )
+
+    if alpha_spec is not None and alpha_spec.alpha_exact:
+        return _run_exact_1d_bootstrap(alpha_spec, rank_spec, de_fixed, dtype_dt, n_units, n_resamples, method, rng)
+
+    p_units = [1.0 / n_units] * n_units
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    alpha_star = np.empty(n_resamples, dtype=dtype_dt)
+    n_below = 0
+
+    # Mean-shifted, overflow-scaled float64 rank-2 path
+    y_shift0 = y_domain - y_domain[v_p[0]]
+    max_abs = float(np.max(np.abs(y_shift0)))
+    scale = max_abs if max_abs > 1e140 else 1.0
+    ys0 = y_shift0 / scale
+
+    _, n_v_o_f64, _, n_o_f64 = _sparse_marginals(v_p, c_p, n_values, m_u[valid_u])
+    ys = ys0 - float(np.sum(n_v_o_f64 * ys0)) / n_o_f64
+
+    de_fixed_scaled: float | None = None
+    if ref is not None:
+        _, v_r, c_r, m_r, _ = _sparse_pairable(ref)
+        _, n_v_e_f64, _, n_e_f64 = _sparse_marginals(v_r, c_r, n_values, m_r)
+        mean_e = float(np.sum(n_v_e_f64 * ys)) / n_e_f64
+        diff_e = ys - mean_e
+        de_fixed_scaled = 2.0 * float(np.sum(n_v_e_f64 * (diff_e * diff_e))) / (n_e_f64 - 1.0)
+
+    m_u_f = np.where(valid_u, m_u, 0).astype(np.float64)
+    safe_m_u = np.where(valid_u, m_u_f, 1.0)
+    y_obs = ys[v_p]
+    if c_p is None:
+        s1_u = np.asarray(np.bincount(u_p, weights=y_obs, minlength=n_units), dtype=np.float64)
+        mean_u = np.where(valid_u, s1_u / safe_m_u, 0.0)
+        diff_u = y_obs - mean_u[u_p]
+        ss_u = np.asarray(np.bincount(u_p, weights=diff_u * diff_u, minlength=n_units), dtype=np.float64)
+    else:
+        c_p_f = c_p.astype(np.float64)
+        s1_u = np.asarray(np.bincount(u_p, weights=c_p_f * y_obs, minlength=n_units), dtype=np.float64)
+        mean_u = np.where(valid_u, s1_u / safe_m_u, 0.0)
+        diff_u = y_obs - mean_u[u_p]
+        ss_u = np.asarray(np.bincount(u_p, weights=c_p_f * (diff_u * diff_u), minlength=n_units), dtype=np.float64)
+
+    num_u = np.where(valid_u, 2.0 * (m_u_f / np.maximum(m_u_f - 1.0, 1.0)) * ss_u, 0.0)
+    s2_u = ss_u + m_u_f * (mean_u * mean_u)
+    unit_mat = np.column_stack([m_u_f, num_u, s1_u, s2_u])
+    u_min, u_max = _sparse_unit_minmax(u_p, v_p, ys, n_units)
+
+    for start in range(0, n_resamples, batch_size):
+        end = min(start + batch_size, n_resamples)
+        w_batch = rng.multinomial(n_units, p_units, size=end - start)
+        stats = w_batch.astype(np.float64, copy=False) @ unit_mat
+        alpha_batch = _eval_float_1d_stats(
+            stats, w_batch, de_fixed_scaled, valid_u, m_u_f, mean_u, ss_u, u_min, u_max, dtype_dt
+        )
+        alpha_star[start:end] = alpha_batch
+        if rank_spec is not None:
+            n_below += _count_exact_1d_below(w_batch, np.isfinite(alpha_batch), None, None, None, has_ref, rank_spec)
+
+    alpha_jack = None
+    if method == "bca":
+        if rank_spec is None:
+            obs_arr = _eval_float_1d_stats(
+                np.sum(unit_mat, axis=0, keepdims=True),
+                np.ones((1, n_units), dtype=np.int_),
+                de_fixed_scaled,
+                valid_u,
+                m_u_f,
+                mean_u,
+                ss_u,
+                u_min,
+                u_max,
+                dtype_dt,
+            )
+            obs_ref = obs_arr[0] if np.isfinite(obs_arr[0]) else obs_res.alpha
+            valid_alphas = alpha_star[np.isfinite(alpha_star)]
+            n_below = int(np.count_nonzero(valid_alphas < obs_ref))
+        j_stats = np.sum(unit_mat, axis=0) - unit_mat
+        alpha_jack = _eval_float_1d_stats(
+            j_stats, None, de_fixed_scaled, valid_u, m_u_f, mean_u, ss_u, u_min, u_max, np.dtype(np.float64)
+        )
+    return alpha_star, n_below, alpha_jack, m_u_f
+
+
+def _eval_float_2d_circular_stats(
+    stats: npt.NDArray[np.float64],
+    w_batch: npt.NDArray | None,
+    de_fixed: float | None,
+    valid_u: npt.NDArray[np.bool_],
+    m_u_f: npt.NDArray[np.float64],
+    mean_p_u: npt.NDArray[np.float64],
+    mean_q_u: npt.NDArray[np.float64],
+    ss_pq_u: npt.NDArray[np.float64],
+    u_rem_min: npt.NDArray[np.float64],
+    u_rem_max: npt.NDArray[np.float64],
+    out_dtype: np.dtype,
+) -> npt.NDArray:
+    """Evaluate float64 2D unit-circle bootstrap/jackknife alphas from stats = W @ U."""
+    n_star = stats[:, 0]
+    num_star = stats[:, 1]
+    valid_n = n_star > 1.0
+    safe_n = np.maximum(n_star, 2.0)
+    do_star = np.where(valid_n, num_star / safe_n, np.nan)
+    if de_fixed is not None:
+        return np.where(valid_n, out_dtype.type(1.0) - (do_star / de_fixed).astype(out_dtype), np.nan)
+    p1_star = stats[:, 2]
+    q1_star = stats[:, 3]
+    r2_star = stats[:, 4]
+    ss_e = np.where(valid_n, r2_star - (p1_star * p1_star + q1_star * q1_star) / safe_n, 0.0)
+    _refine_2d_ss_e(
+        ss_e, r2_star, num_star, valid_n, w_batch, valid_u, m_u_f, mean_p_u, mean_q_u, ss_pq_u, u_rem_min, u_rem_max
+    )
+    de_star = np.where(valid_n, 0.5 * ss_e / (safe_n - 1.0), 0.0)
+    valid_mask = valid_n & (de_star > 0.0)
+    tiny = float(np.finfo(np.float64).tiny)
+    ratios = np.where(valid_mask, do_star / np.maximum(de_star, tiny), np.nan)
+    return np.where(valid_mask, out_dtype.type(1.0) - ratios.astype(out_dtype), np.nan)
+
+
+def _bootstrap_circular_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    u_f: float,
+    u_int: int | None,
+    obs_res: AlphaResult[Any],
+    dtype_dt: np.dtype,
+    n_resamples: int,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
+    """Matrix-free O(B*N) bootstrap engine for circular metric via 2D unit-circle variance."""
+    n_units = obs.n_units
+    n_values = len(obs.domain)
+    u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
+
+    if u_int is not None and np.issubdtype(obs.domain.dtype, np.integer):
+        rem = np.remainder(obs.domain, u_int).astype(np.float64)
+    else:
+        rem = np.remainder(obs.domain.astype(np.float64, copy=False), u_f)
+    rem_rel = np.remainder(rem - rem[0], u_f)
+    theta = (2.0 * np.pi / u_f) * rem_rel
+    p0 = np.cos(theta)
+    q0 = np.sin(theta)
+
+    _, n_v_o_f64, _, n_o_f64 = _sparse_marginals(v_p, c_p, n_values, m_u[valid_u])
+    p_dom = p0 - float(np.sum(n_v_o_f64 * p0)) / n_o_f64
+    q_dom = q0 - float(np.sum(n_v_o_f64 * q0)) / n_o_f64
+
+    m_u_f = np.where(valid_u, m_u, 0).astype(np.float64)
+    safe_m_u = np.where(valid_u, m_u_f, 1.0)
+    p_obs = p_dom[v_p]
+    q_obs = q_dom[v_p]
+    if c_p is None:
+        p1_u = np.asarray(np.bincount(u_p, weights=p_obs, minlength=n_units), dtype=np.float64)
+        q1_u = np.asarray(np.bincount(u_p, weights=q_obs, minlength=n_units), dtype=np.float64)
+        mean_p_u = np.where(valid_u, p1_u / safe_m_u, 0.0)
+        mean_q_u = np.where(valid_u, q1_u / safe_m_u, 0.0)
+        dp_u = p_obs - mean_p_u[u_p]
+        dq_u = q_obs - mean_q_u[u_p]
+        ss_pq_u = np.asarray(np.bincount(u_p, weights=dp_u * dp_u + dq_u * dq_u, minlength=n_units), dtype=np.float64)
+    else:
+        c_p_f = c_p.astype(np.float64)
+        p1_u = np.asarray(np.bincount(u_p, weights=c_p_f * p_obs, minlength=n_units), dtype=np.float64)
+        q1_u = np.asarray(np.bincount(u_p, weights=c_p_f * q_obs, minlength=n_units), dtype=np.float64)
+        mean_p_u = np.where(valid_u, p1_u / safe_m_u, 0.0)
+        mean_q_u = np.where(valid_u, q1_u / safe_m_u, 0.0)
+        dp_u = p_obs - mean_p_u[u_p]
+        dq_u = q_obs - mean_q_u[u_p]
+        ss_pq_u = np.asarray(
+            np.bincount(u_p, weights=c_p_f * (dp_u * dp_u + dq_u * dq_u), minlength=n_units), dtype=np.float64
+        )
+
+    num_u = np.where(valid_u, 0.5 * (m_u_f / np.maximum(m_u_f - 1.0, 1.0)) * ss_pq_u, 0.0)
+    r2_u = ss_pq_u + m_u_f * (mean_p_u * mean_p_u + mean_q_u * mean_q_u)
+    unit_mat = np.column_stack([m_u_f, num_u, p1_u, q1_u, r2_u])
+    u_rem_min, u_rem_max = _sparse_unit_minmax(u_p, v_p, rem_rel, n_units)
+    de_fixed = float(obs_res.d_e) if ref is not None else None
+
+    p_units = [1.0 / n_units] * n_units
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    alpha_star = np.empty(n_resamples, dtype=dtype_dt)
+    for start in range(0, n_resamples, batch_size):
+        end = min(start + batch_size, n_resamples)
+        w_batch = rng.multinomial(n_units, p_units, size=end - start)
+        stats = w_batch.astype(np.float64, copy=False) @ unit_mat
+        alpha_star[start:end] = _eval_float_2d_circular_stats(
+            stats, w_batch, de_fixed, valid_u, m_u_f, mean_p_u, mean_q_u, ss_pq_u, u_rem_min, u_rem_max, dtype_dt
+        )
+
+    n_below = 0
+    alpha_jack: npt.NDArray | None = None
+    if method == "bca":
+        obs_arr = _eval_float_2d_circular_stats(
+            np.sum(unit_mat, axis=0, keepdims=True),
+            np.ones((1, n_units), dtype=np.int_),
+            de_fixed,
+            valid_u,
+            m_u_f,
+            mean_p_u,
+            mean_q_u,
+            ss_pq_u,
+            u_rem_min,
+            u_rem_max,
+            dtype_dt,
+        )
+        obs_ref = obs_arr[0] if np.isfinite(obs_arr[0]) else obs_res.alpha
+        valid_alphas = alpha_star[np.isfinite(alpha_star)]
+        n_below = int(np.count_nonzero(valid_alphas < obs_ref))
+        j_stats = np.sum(unit_mat, axis=0) - unit_mat
+        alpha_jack = _eval_float_2d_circular_stats(
+            j_stats,
+            None,
+            de_fixed,
+            valid_u,
+            m_u_f,
+            mean_p_u,
+            mean_q_u,
+            ss_pq_u,
+            u_rem_min,
+            u_rem_max,
+            np.dtype(np.float64),
+        )
+    return alpha_star, n_below, alpha_jack, m_u_f
+
+
+def _interval_y_and_exact_z(
+    domain: npt.NDArray,
+    dtype_dt: np.dtype,
+) -> tuple[npt.NDArray[np.float64], int, npt.NDArray[np.int64] | None]:
+    """Return (y_domain, d_mult, exact_int_z) for interval metric domain."""
+    max_exact = _max_exact_int(np.result_type(dtype_dt, np.float64))
+    exact_int_z: npt.NDArray[np.int64] | None = None
+    d_mult = 1
+    if np.issubdtype(domain.dtype, np.integer):
+        shifted_int = (domain - np.min(domain)).astype(np.int64)
+        return shifted_int.astype(np.float64), 1, shifted_int
+    y_domain = domain.astype(np.float64, copy=False)
+    dom_shift = y_domain - np.min(y_domain)
+    if float(np.max(dom_shift)) <= max_exact:
+        if np.all(dom_shift == np.floor(dom_shift)):
+            exact_int_z = np.rint(dom_shift).astype(np.int64)
+        else:
+            doubled = dom_shift * 2.0
+            if np.all(doubled == np.floor(doubled)):
+                d_mult = 2
+                exact_int_z = np.rint(doubled).astype(np.int64)
+    return y_domain, d_mult, exact_int_z
+
+
+def _resolve_matrix_free_bootstrap_kind(
+    domain: npt.NDArray,
+    raw_vc: npt.NDArray[np.int_] | None,
+    level_of_measurement: LevelOfMeasurement,
+    dtype_dt: np.dtype,
+    has_ref: bool,
+    random_coincidences: Any,
+) -> tuple[str, tuple[float, int | None] | None] | None:
+    """Return (kind, circ_u) if eligible for matrix-free bootstrap_ci, else None."""
+    if random_coincidences is not None or dtype_dt == np.longdouble:
+        return None
+    kind_info = _matrix_free_metric_kind(level_of_measurement)
+    if kind_info is None:
+        return None
+    kind, param = kind_info
+    if kind == "nominal" or (kind == "ordinal" and not has_ref):
+        return None
+    if raw_vc is not None and _domain_has_duplicates(domain):
+        return None
+    if kind == "interval":
+        if not _is_native_finite_numeric_domain(domain):
+            return None
+        if np.issubdtype(domain.dtype, np.integer) and int(np.max(domain)) - int(np.min(domain)) >= (1 << 53):
+            return None
+        return kind, None
+    if kind == "circular":
+        if not _is_native_finite_numeric_domain(domain):
+            return None
+        circ_u = _resolve_circular_fast_u(domain, param)
+        return (kind, circ_u) if circ_u is not None else None
+    return kind, None
+
+
+def _try_bootstrap_ci_matrix_free(
+    obs_sparse: _SparseRatings,
+    raw_vc: npt.NDArray[np.int_] | None,
+    level_of_measurement: LevelOfMeasurement,
+    dtype_dt: np.dtype,
+    confidence_level: float,
+    n_resamples: int,
+    alternative_threshold: float | np.floating | np.integer | None,
+    method: Literal["percentile", "bca", "basic", "normal"],
+    random_state: int | np.random.Generator | np.random.RandomState | None,
+    all_rel_arr: npt.NDArray | None,
+    all_value_counts: Any,
+    random_coincidences: Any,
+    return_distribution: bool,
+) -> BootstrapResult | None:
+    """Compute bootstrap_ci without (N, V) or (V, V) matrices for eligible metrics, or return None."""
+    has_ref = all_rel_arr is not None or all_value_counts is not None
+    domain = obs_sparse.domain
+    resolved = _resolve_matrix_free_bootstrap_kind(
+        domain, raw_vc, level_of_measurement, dtype_dt, has_ref, random_coincidences
+    )
+    if resolved is None:
+        return None
+    kind, circ_u = resolved
+
+    obs_res = _try_alpha_matrix_free(
+        obs_sparse=obs_sparse,
+        raw_vc=raw_vc,
+        level_of_measurement=level_of_measurement,
+        dtype=dtype_dt,
+        all_rel_arr=all_rel_arr,
+        all_value_counts=all_value_counts,
+        random_coincidences=None,
+    )
+    assert obs_res is not None
+    ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts) if has_ref else None
+    rng = _get_rng(random_state)
+
+    if kind == "interval":
+        y_domain, d_mult, exact_int_z = _interval_y_and_exact_z(domain, dtype_dt)
+        alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
+            obs_sparse, ref_sparse, y_domain, d_mult, exact_int_z, obs_res, dtype_dt, n_resamples, method, rng
+        )
+    elif kind == "ordinal":
+        assert ref_sparse is not None
+        _, v_r, c_r, m_r, _ = _sparse_pairable(ref_sparse)
+        n_v_e_int, n_v_e_f64, _, _ = _sparse_marginals(v_r, c_r, len(domain), m_r)
+        y_domain = np.cumsum(n_v_e_f64) - 0.5 * n_v_e_f64
+        exact_two_r = (2 * np.cumsum(n_v_e_int) - n_v_e_int).astype(np.int64) if n_v_e_int is not None else None
+        alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
+            obs_sparse, ref_sparse, y_domain, 2, exact_two_r, obs_res, dtype_dt, n_resamples, method, rng
+        )
+    else:
+        assert circ_u is not None
+        u_f, u_int = circ_u
+        alpha_star, n_below, alpha_jack, den_u = _bootstrap_circular_sparse(
+            obs_sparse, ref_sparse, u_f, u_int, obs_res, dtype_dt, n_resamples, method, rng
+        )
+
+    return _finalize_bootstrap_result(
+        observed_alpha=obs_res.alpha,
+        alpha_star=alpha_star,
+        n_below=n_below,
+        confidence_level=confidence_level,
+        method=method,
+        alternative_threshold=alternative_threshold,
+        return_distribution=return_distribution,
+        den_u=den_u,
+        alpha_jack=alpha_jack,
+        dtype_dt=dtype_dt,
+        warn_stacklevel=4,
+    )
+
+
 def bootstrap_ci(  # noqa: C901
     reliability_data: Any = None,
     value_counts: Any = None,
@@ -3692,7 +4536,7 @@ def bootstrap_ci(  # noqa: C901
     if np.issubdtype(dtype_dt, np.complexfloating):
         raise ValueError("bootstrap_ci does not support complex dtypes.")
 
-    counts, domain, all_rel_arr = _prepare_data_and_domain(
+    obs_sparse, all_rel_arr, raw_vc = _prepare_sparse_data_and_domain(
         reliability_data=reliability_data,
         value_counts=value_counts,
         value_domain=value_domain,
@@ -3705,6 +4549,7 @@ def bootstrap_ci(  # noqa: C901
         unit_col=unit_col,
         value_col=value_col,
     )
+    domain = obs_sparse.domain
 
     _validate_metric_domain(domain, level_of_measurement)
 
@@ -3713,6 +4558,26 @@ def bootstrap_ci(  # noqa: C901
 
     if random_coincidences is not None:
         random_coincidences = _to_numpy_array(random_coincidences, dtype=dtype)
+
+    fast_boot = _try_bootstrap_ci_matrix_free(
+        obs_sparse=obs_sparse,
+        raw_vc=raw_vc,
+        level_of_measurement=level_of_measurement,
+        dtype_dt=dtype_dt,
+        confidence_level=confidence_level,
+        n_resamples=n_resamples,
+        alternative_threshold=alternative_threshold,
+        method=method,
+        random_state=random_state,
+        all_rel_arr=all_rel_arr,
+        all_value_counts=all_value_counts,
+        random_coincidences=random_coincidences,
+        return_distribution=return_distribution,
+    )
+    if fast_boot is not None:
+        return fast_boot
+
+    counts = raw_vc if raw_vc is not None else _sparse_to_value_counts(obs_sparse)
 
     obs_res = alpha(
         value_counts=counts,
@@ -3880,79 +4745,40 @@ def bootstrap_ci(  # noqa: C901
                     dtype_dt,
                 )
 
-    finite_mask = np.isfinite(alpha_star)
-    valid_alphas = alpha_star[finite_mask]
-    n_invalid = n_resamples - len(valid_alphas)
-    if len(valid_alphas) < 2:
-        raise ValueError(
-            "Fewer than 2 valid bootstrap resamples could be estimated "
-            "(resamples had zero expected disagreement or fewer than 2 pairable ratings)."
+    if method == "bca" and not is_marginal_dep and rank_spec is None:
+        assert num_u is not None and d is not None and diag_d is not None
+        obs_boot_arr, _, _, _ = _eval_non_marginal_batch(
+            np.ones((1, n_units), dtype=dtype_dt),
+            num_u,
+            den_u,
+            nv_matrix,
+            d,
+            diag_d,
+            de_fixed,
+            alpha_spec,
+            dtype_dt,
+            safe_de_min,
         )
-    if n_invalid > 0:
-        warnings.warn(
-            f"{n_invalid} of {n_resamples} bootstrap resamples had zero expected disagreement "
-            "or fewer than 2 pairable ratings, and were omitted from confidence interval estimation.",
-            UserWarning,
-            stacklevel=2,
-        )
+        obs_ref = obs_boot_arr[0] if np.isfinite(obs_boot_arr[0]) else observed_alpha
+        n_below = int(np.count_nonzero(alpha_star[np.isfinite(alpha_star)] < obs_ref))
 
-    se = float(np.std(valid_alphas, ddof=1))
-
-    alpha_low_pct = 100.0 * (1.0 - confidence_level) / 2.0
-    alpha_high_pct = 100.0 - alpha_low_pct
-
-    if method == "percentile":
-        ci_low = float(np.percentile(valid_alphas, alpha_low_pct))
-        ci_high = float(np.percentile(valid_alphas, alpha_high_pct))
-    elif method == "basic":
-        ci_low = float(2.0 * observed_alpha - np.percentile(valid_alphas, alpha_high_pct))
-        ci_high = float(2.0 * observed_alpha - np.percentile(valid_alphas, alpha_low_pct))
-    elif method == "normal":
-        alpha_tail = (1.0 - confidence_level) / 2.0
-        z = -_norm_ppf(alpha_tail)
-        ci_low = float(observed_alpha - z * se)
-        ci_high = float(observed_alpha + z * se)
-    elif method == "bca":
-        if not is_marginal_dep and rank_spec is None:
-            assert num_u is not None and d is not None and diag_d is not None
-            obs_boot_arr, _, _, _ = _eval_non_marginal_batch(
-                np.ones((1, n_units), dtype=dtype_dt),
-                num_u,
-                den_u,
-                nv_matrix,
-                d,
-                diag_d,
-                de_fixed,
-                alpha_spec,
-                dtype_dt,
-                safe_de_min,
-            )
-            obs_ref = obs_boot_arr[0] if np.isfinite(obs_boot_arr[0]) else observed_alpha
-            n_below = int(np.count_nonzero(valid_alphas < obs_ref))
-        ci_low, ci_high = _compute_bca_interval(
-            valid_alphas=valid_alphas,
-            n_below=n_below,
-            confidence_level=confidence_level,
-            num_u=num_u,
-            den_u=den_u,
-            nv_matrix=nv_matrix,
-            d=d,
-            de_fixed=de_fixed,
-            fallback_pct=(alpha_low_pct, alpha_high_pct),
-            domain=domain,
-            distance_metric=distance_metric,
-            counts=counts_float,
-            weights=weights,
-            dtype=dtype_dt,
-            is_marginal_dependent=is_marginal_dep,
-        )
-
-    q_val = float(np.mean(valid_alphas < alternative_threshold)) if alternative_threshold is not None else None
-
-    return BootstrapResult(
-        alpha=float(observed_alpha),
-        confidence_interval=(ci_low, ci_high),
-        standard_error=se,
-        q_value=q_val,
-        resamples=alpha_star if return_distribution else None,
+    return _finalize_bootstrap_result(
+        observed_alpha=observed_alpha,
+        alpha_star=alpha_star,
+        n_below=n_below,
+        confidence_level=confidence_level,
+        method=method,
+        alternative_threshold=alternative_threshold,
+        return_distribution=return_distribution,
+        den_u=den_u,
+        num_u=num_u,
+        nv_matrix=nv_matrix,
+        d=d,
+        de_fixed=de_fixed,
+        domain=domain,
+        distance_metric=distance_metric,
+        counts=counts_float,
+        weights=weights,
+        dtype_dt=dtype_dt,
+        is_marginal_dep=is_marginal_dep,
     )
