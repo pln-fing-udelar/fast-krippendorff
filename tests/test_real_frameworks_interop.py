@@ -269,7 +269,7 @@ def test_real_array_api_strict() -> None:
     expected = alpha(raw, level_of_measurement="interval")
 
     arr = xp.asarray(raw, dtype=xp.float64)
-    assert not hasattr(arr, "__array__")
+    assert callable(getattr(arr, "__dlpack__", None))
     assert np.isclose(alpha(arr, level_of_measurement="interval"), expected)
     assert np.isclose(alpha(arr.mT, coders_axis="columns", level_of_measurement="interval"), expected)
 
