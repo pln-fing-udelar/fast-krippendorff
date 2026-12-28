@@ -103,6 +103,17 @@ def test_real_pandas_wide_and_nullable_dtypes() -> None:
         alpha([[1.0, 2.0, 3.0], [1.0, 2.0, 4.0]], level_of_measurement="interval"),
     )
 
+    # Pandas Series as value_domain
+    assert np.isclose(
+        alpha(
+            df_wide,
+            coders_axis="columns",
+            value_domain=pd.Series([1.0, 2.0, 3.0, 4.0]),
+            level_of_measurement="interval",
+        ),
+        expected,
+    )
+
 
 def test_real_pandas_tidy_table_and_multilabel() -> None:
     pd = pytest.importorskip("pandas")
@@ -221,9 +232,11 @@ def test_real_pytorch_tensors_autograd_and_large_ints() -> None:
     t_i64 = torch.tensor([[0, b, b + 1], [0, b + 1, b]], dtype=torch.int64)
     assert np.isclose(alpha(t_i64, level_of_measurement="nominal"), 1.0 / 6.0)
 
-    # Tensor as value_counts and all_reliability_data
+    # Tensor as value_counts, value_domain, and all_reliability_data
     t_vc = torch.tensor([[2, 0], [0, 2]], dtype=torch.int64)
     assert np.isclose(alpha(value_counts=t_vc, level_of_measurement="nominal"), 1.0)
+    t_dom = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float64, requires_grad=True)
+    assert np.isclose(alpha(t_f64, value_domain=t_dom, level_of_measurement="interval"), expected)
     assert np.isclose(
         alpha(t_f64[:, :3], all_reliability_data=t_f64, level_of_measurement="interval"),
         alpha(np.asarray(raw)[:, :3], all_reliability_data=raw, level_of_measurement="interval"),
@@ -281,9 +294,11 @@ def test_real_array_api_strict() -> None:
     arr_i64 = xp.asarray([[0, b, b + 1], [0, b + 1, b]], dtype=xp.int64)
     assert np.isclose(alpha(arr_i64, level_of_measurement="nominal"), 1.0 / 6.0)
 
-    # Array API arrays as value_counts and all_reliability_data
+    # Array API arrays as value_counts, value_domain, and all_reliability_data
     vc_arr = xp.asarray([[2, 0], [0, 2]], dtype=xp.int64)
     assert np.isclose(alpha(value_counts=vc_arr, level_of_measurement="nominal"), 1.0)
+    dom_arr = xp.asarray([1.0, 2.0, 3.0, 4.0, 5.0], dtype=xp.float64)
+    assert np.isclose(alpha(arr, value_domain=dom_arr, level_of_measurement="interval"), expected)
     assert np.isclose(
         alpha(arr[:, :3], all_reliability_data=arr, level_of_measurement="interval"),
         alpha(np.asarray(raw)[:, :3], all_reliability_data=raw, level_of_measurement="interval"),
