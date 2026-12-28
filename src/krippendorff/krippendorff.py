@@ -1412,6 +1412,7 @@ class _SparseRatings(NamedTuple):
     n_units: int
     domain: npt.NDArray
     counts: npt.NDArray[np.int_] | None = None
+    unit_keys: tuple[Any, ...] | None = None
 
 
 def _needs_object_comparison(a: npt.NDArray, b: npt.NDArray) -> bool:
@@ -2007,6 +2008,7 @@ def _dict_reliability_data_to_sparse(
         val_codes=np.array(v_codes, dtype=np.intp),
         n_units=len(units),
         domain=domain_arr,
+        unit_keys=tuple(units),
     )
 
 
@@ -2135,6 +2137,7 @@ def _columns_to_sparse(  # noqa: C901
         val_codes=np.array([val_map[v] for v in valid_v], dtype=np.intp),
         n_units=len(unit_map),
         domain=domain_arr,
+        unit_keys=tuple(unit_map.keys()),
     )
 
 
@@ -3082,6 +3085,18 @@ def alpha(
     value_col : hashable, optional
         Column name or index identifying assigned ratings in a long/tidy tabular `reliability_data`.
         Must be specified together with `coder_col` and `unit_col`.
+    clusters : array_like or Mapping, optional
+        Cluster assignments for cluster-robust (block) bootstrapping. When provided, whole
+        clusters of units are resampled with replacement (and BCa uses leave-one-cluster-out
+        jackknife). Accepts a 1D sequence of length `N` (one cluster label per unit) for 2D
+        arrays, DataFrames, tensors, or `value_counts`, or a `{unit_id: cluster_id}` mapping for
+        dict-of-dicts / tidy tables (or integer-indexed units). Must contain at least 2 distinct
+        non-missing clusters. Cannot be combined with `cluster_col`.
+    cluster_col : hashable, optional
+        Column name or index identifying each unit's cluster in a long/tidy tabular
+        `reliability_data`. Must be specified together with `coder_col`, `unit_col`, and
+        `value_col`. Every row for the same unit must share the same non-missing cluster label.
+        Cannot be combined with `clusters`.
 
     all_reliability_data : array_like, with shape (M, N_all), optional
         Reference reliability data matrix representing the full population or reference dataset,
@@ -3393,6 +3408,100 @@ def _is_metric_marginal_dependent(metric_spec: LevelOfMeasurement) -> bool:
     return True
 
 
+def _extract_table_cluster_map(
+    table: Any,
+    coder_col: Any,
+    unit_col: Any,
+    value_col: Any,
+    cluster_col: Any,
+) -> tuple[dict[str, list[Any]], dict[Any, Any]]:
+    """Extract (coder, unit, value, cluster) columns in a single pass and map each unit to its cluster."""
+    is_column_accessible = (
+        isinstance(table, Mapping)
+        or hasattr(table, "columns")
+        or (hasattr(table, "dtype") and getattr(table.dtype, "names", None) is not None)
+    )
+    if is_column_accessible:
+        c_list = list(table[coder_col])
+        u_list = list(table[unit_col])
+        v_list = list(table[value_col])
+        cl_list = list(table[cluster_col])
+    else:
+        c_list, u_list, v_list, cl_list = [], [], [], []
+        for row in table:
+            c_list.append(row[coder_col])
+            u_list.append(row[unit_col])
+            v_list.append(row[value_col])
+            cl_list.append(row[cluster_col])
+
+    if not (len(c_list) == len(u_list) == len(v_list) == len(cl_list)):
+        raise ValueError("Columns coder_col, unit_col, value_col, and cluster_col must all have the same length.")
+
+    unit_to_cluster: dict[Any, Any] = {}
+    for u, cl in zip(u_list, cl_list, strict=True):
+        if _is_missing(u):
+            continue
+        if _is_missing(cl):
+            raise ValueError("clusters cannot contain missing values.")
+        cl_norm = _normalize_scalar(cl)
+        prev = unit_to_cluster.get(u, _DEFAULT_COL)
+        if prev is _DEFAULT_COL:
+            unit_to_cluster[u] = cl_norm
+        elif prev != cl_norm:
+            raise ValueError(f"Unit {u!r} is assigned to multiple clusters ({prev!r} and {cl_norm!r}).")
+
+    return {"__coder": c_list, "__unit": u_list, "__value": v_list}, unit_to_cluster
+
+
+def _resolve_cluster_ids(
+    n_units: int,
+    unit_keys: tuple[Any, ...] | None,
+    clusters: Any,
+) -> tuple[npt.NDArray[np.intp], int] | None:
+    """Validate clusters and return (cluster_ids of shape (N,), n_clusters) or None."""
+    if clusters is None:
+        return None
+    if isinstance(clusters, Mapping):
+        keys = unit_keys if unit_keys is not None else tuple(range(n_units))
+        raw_labels: list[Any] = []
+        for key in keys:
+            if key not in clusters:
+                raise ValueError(f"Unit {key!r} is missing from clusters mapping.")
+            raw_labels.append(clusters[key])
+    else:
+        arr = _to_numpy_array(clusters)
+        if arr.ndim != 1 or len(arr) != n_units:
+            raise ValueError(f"clusters must be a 1D sequence of length {n_units}, got shape {arr.shape}.")
+        raw_labels = _to_scalar_list(arr)
+
+    if any(_is_missing(lbl) for lbl in raw_labels):
+        raise ValueError("clusters cannot contain missing values.")
+
+    label_map: dict[Any, int] = {}
+    ids = np.empty(n_units, dtype=np.intp)
+    for i, lbl in enumerate(raw_labels):
+        norm = _normalize_scalar(lbl)
+        idx = label_map.get(norm)
+        if idx is None:
+            idx = len(label_map)
+            label_map[norm] = idx
+        ids[i] = idx
+    if len(label_map) < 2:
+        raise ValueError("clusters must contain at least 2 distinct clusters.")
+    return ids, len(label_map)
+
+
+def _aggregate_by_clusters(
+    arr: npt.NDArray,
+    cluster_ids: npt.NDArray[np.intp],
+    n_clusters: int,
+) -> npt.NDArray:
+    """Sum rows of a 1D or 2D unit-level array into cluster rows."""
+    out = np.zeros((n_clusters, *arr.shape[1:]), dtype=arr.dtype)
+    np.add.at(out, cluster_ids, arr)
+    return out
+
+
 def _compute_dense_jackknife(
     num_u: npt.NDArray | None,
     den_u: npt.NDArray,
@@ -3405,9 +3514,10 @@ def _compute_dense_jackknife(
     weights: npt.NDArray | None,
     dtype: np.dtype,
     is_marginal_dependent: bool,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> npt.NDArray:
     """Compute leave-one-out jackknife alpha estimates for the dense bootstrap path."""
-    n_units = len(den_u)
+    n_groups = len(den_u)
     total_den = float(np.sum(den_u))
     n_j = total_den - den_u
     valid_j = n_j > 1
@@ -3426,26 +3536,33 @@ def _compute_dense_jackknife(
         o_total = counts.T @ weights
         o_total[diag_idx, diag_idx] -= weights.sum(axis=0)
         total_nv = np.sum(nv_matrix, axis=0)
-        alpha_jack = np.empty(n_units, dtype=dtype)
-        for u in range(n_units):
-            nu = n_j[u]
+        alpha_jack = np.empty(n_groups, dtype=dtype)
+        for g in range(n_groups):
+            nu = n_j[g]
             if nu <= 1:
-                alpha_jack[u] = np.nan
+                alpha_jack[g] = np.nan
                 continue
-            nv_u = total_nv - nv_matrix[u]
-            cu = counts[u]
-            wu = weights[u]
-            ou_unit = np.outer(cu, wu)
-            ou_unit[diag_idx, diag_idx] -= wu
-            ou = o_total - ou_unit
+            nv_u = total_nv - nv_matrix[g]
+            if cluster_ids is None:
+                cu = counts[g]
+                wu = weights[g]
+                ou_drop = np.outer(cu, wu)
+                ou_drop[diag_idx, diag_idx] -= wu
+            else:
+                mask_g = cluster_ids == g
+                cg = counts[mask_g]
+                wg = weights[mask_g]
+                ou_drop = cg.T @ wg
+                ou_drop[diag_idx, diag_idx] -= wg.sum(axis=0)
+            ou = o_total - ou_drop
             eu = _random_coincidences(nv_u, dtype=dtype)
             du = _distances(domain, distance_metric, nv_u, dtype=dtype)
             deu = (eu * du).sum() / nu
             if deu == 0.0:
-                alpha_jack[u] = np.nan
+                alpha_jack[g] = np.nan
                 continue
             dou = (ou * du).sum() / nu
-            alpha_jack[u] = 1.0 - dou / deu
+            alpha_jack[g] = 1.0 - dou / deu
         return alpha_jack
     if de_fixed is not None:
         assert num_u is not None
@@ -3490,6 +3607,7 @@ def _compute_bca_interval(
     is_marginal_dependent: bool = False,
     alpha_jack: npt.NDArray | None = None,
     warn_stacklevel: int = 3,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> tuple[float, float]:
     """Compute Bias-Corrected and Accelerated (BCa) bootstrap confidence interval."""
     n_units = len(den_u)
@@ -3520,6 +3638,7 @@ def _compute_bca_interval(
             weights=weights,
             dtype=dtype,
             is_marginal_dependent=is_marginal_dependent,
+            cluster_ids=cluster_ids,
         )
 
     if not np.all(np.isfinite(alpha_jack)):
@@ -3594,6 +3713,8 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
     d: npt.NDArray,
     has_ref: bool,
     dtype: np.dtype,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> _ExactBootstrapSpec | None:
     """Build exact integer-scaled bootstrap terms if worst-case resamples stay exact in dtype."""
     if not (np.all(np.isfinite(d)) and np.all(d >= 0)):
@@ -3620,8 +3741,11 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
         return None
 
     n_units = counts.shape[0]
+    n_groups = n_clusters if n_clusters is not None else n_units
+    den_u_int = np.where(valid_units, pairable, 0).astype(np.int64, copy=False)
+    den_g_int = _aggregate_by_clusters(den_u_int, cluster_ids, n_groups) if cluster_ids is not None else den_u_int
     max_m = int(np.max(pairable[valid_units]))
-    max_n = n_units * max_m
+    max_n = n_groups * int(np.max(den_g_int))
     max_denom_e = max_n * max_n * max_d
     if max_n > max_exact or max_m * max_m * max_d > max_exact or (not has_ref and max_denom_e > max_exact):
         return None
@@ -3632,10 +3756,16 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
     valid_idx = np.flatnonzero(valid_units)
     scale_arr_int = np.zeros(n_units, dtype=np.int64)
     scale_arr_int[valid_idx] = scale_l // (pairable[valid_idx] - 1)
-    max_num_u_l = max(int(num_u_raw[u]) * int(scale_arr_int[u]) for u in valid_idx)
-    max_num_l = n_units * max_num_u_l
+    num_u_l_py = [int(num_u_raw[u]) * int(scale_arr_int[u]) if valid_units[u] else 0 for u in range(n_units)]
+    if cluster_ids is not None:
+        num_g_l_py = [0] * n_groups
+        for u, g in enumerate(cluster_ids.tolist()):
+            num_g_l_py[g] += num_u_l_py[u]
+    else:
+        num_g_l_py = num_u_l_py
+    max_num_l = n_groups * max(num_g_l_py)
 
-    constant_n = bool(np.all(pairable == pairable[0]))
+    constant_n = bool(np.all(den_g_int == den_g_int[0]))
     if has_ref:
         max_ratio_num = max_num_l
         max_ratio_den = max_n
@@ -3649,9 +3779,10 @@ def _prepare_exact_bootstrap_spec(  # noqa: C901
     if max_ratio_num > max_exact or max_ratio_den > max_exact:
         return None
 
-    num_u_scaled = num_u_raw * scale_arr_int.astype(dtype, copy=False)
-    den_u = np.where(valid_units, pairable, 0).astype(dtype, copy=False)
-    nv_matrix = np.where(valid_units[:, np.newaxis], c_fl, dtype.type(0.0))
+    num_u_scaled = np.array(num_g_l_py, dtype=dtype)
+    den_u = den_g_int.astype(dtype, copy=False)
+    nv_u = np.where(valid_units[:, np.newaxis], c_fl, dtype.type(0.0))
+    nv_matrix = _aggregate_by_clusters(nv_u, cluster_ids, n_groups) if cluster_ids is not None else nv_u
 
     obs_num_l = int(num_u_scaled.sum())
     obs_n = int(den_u.sum())
@@ -3868,6 +3999,7 @@ def _finalize_bootstrap_result(
     dtype_dt: np.dtype = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
     is_marginal_dep: bool = False,
     warn_stacklevel: int = 3,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> BootstrapResult:
     """Validate bootstrap replicates and assemble the final BootstrapResult."""
     n_resamples = len(alpha_star)
@@ -3919,6 +4051,7 @@ def _finalize_bootstrap_result(
             is_marginal_dependent=is_marginal_dep,
             alpha_jack=alpha_jack,
             warn_stacklevel=warn_stacklevel + 1,
+            cluster_ids=cluster_ids,
         )
 
     q_val = float(np.mean(valid_alphas < alternative_threshold)) if alternative_threshold is not None else None
@@ -3984,7 +4117,7 @@ class _Exact1DBootstrapSpec(NamedTuple):
     alpha_exact: bool
 
 
-def _prepare_exact_1d_bootstrap_spec(
+def _prepare_exact_1d_bootstrap_spec(  # noqa: C901
     u_p: npt.NDArray[np.intp],
     v_p: npt.NDArray[np.intp],
     c_p: npt.NDArray[np.int_] | None,
@@ -3994,14 +4127,19 @@ def _prepare_exact_1d_bootstrap_spec(
     d_mult: int,
     has_ref: bool,
     spec_dt: np.dtype,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> _Exact1DBootstrapSpec | None:
     """Build exact integer-scaled rank-2 bootstrap terms if worst-case resamples stay exact in spec_dt."""
     n_units = len(m_u)
+    n_groups = n_clusters if n_clusters is not None else n_units
     z = exact_int_z - np.min(exact_int_z)
     z_max = int(np.max(z))
     valid_idx = np.flatnonzero(valid_u)
+    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
+    den_g_int = _aggregate_by_clusters(den_u_int, cluster_ids, n_groups) if cluster_ids is not None else den_u_int
     max_m = int(np.max(m_u[valid_idx]))
-    max_n = n_units * max_m
+    max_n = n_groups * int(np.max(den_g_int))
     max_exact = _max_exact_int(spec_dt)
     d_scale = d_mult * d_mult
 
@@ -4029,14 +4167,23 @@ def _prepare_exact_1d_bootstrap_spec(
         np.add.at(s1_u_int, u_p, c_p * z_obs)
         np.add.at(s2_u_int, u_p, c_p * z_obs * z_obs)
 
-    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
     num_u_raw_int = 2 * (den_u_int * s2_u_int - s1_u_int * s1_u_int)
     scale_arr_int = np.zeros(n_units, dtype=np.int64)
     scale_arr_int[valid_idx] = scale_l // (m_u[valid_idx] - 1)
-    max_num_u_l = max(int(num_u_raw_int[u]) * int(scale_arr_int[u]) for u in valid_idx)
-    max_num_l = n_units * max_num_u_l
+    num_u_l_py = [int(num_u_raw_int[u]) * int(scale_arr_int[u]) if valid_u[u] else 0 for u in range(n_units)]
+    if cluster_ids is not None:
+        num_g_l_py = [0] * n_groups
+        for u, g in enumerate(cluster_ids.tolist()):
+            num_g_l_py[g] += num_u_l_py[u]
+        s1_g_int = _aggregate_by_clusters(s1_u_int, cluster_ids, n_groups)
+        s2_g_int = _aggregate_by_clusters(s2_u_int, cluster_ids, n_groups)
+    else:
+        num_g_l_py = num_u_l_py
+        s1_g_int = s1_u_int
+        s2_g_int = s2_u_int
+    max_num_l = n_groups * max(num_g_l_py)
 
-    constant_n = bool(np.all(m_u == m_u[0]))
+    constant_n = bool(np.all(den_g_int == den_g_int[0]))
     if has_ref:
         max_ratio_num = max_num_l
         max_ratio_den = max_n
@@ -4050,19 +4197,19 @@ def _prepare_exact_1d_bootstrap_spec(
     if max_ratio_num > max_exact or max_ratio_den > max_exact:
         return None
 
-    num_u_scaled = num_u_raw_int.astype(spec_dt) * scale_arr_int.astype(spec_dt)
+    num_g_scaled = np.array(num_g_l_py, dtype=spec_dt)
     unit_mat = np.column_stack(
-        [den_u_int.astype(spec_dt), num_u_scaled, s1_u_int.astype(spec_dt), s2_u_int.astype(spec_dt)]
+        [den_g_int.astype(spec_dt), num_g_scaled, s1_g_int.astype(spec_dt), s2_g_int.astype(spec_dt)]
     )
 
-    obs_num_l = int(np.sum(num_u_scaled))
-    obs_n = int(np.sum(den_u_int))
+    obs_num_l = sum(num_g_l_py)
+    obs_n = int(np.sum(den_g_int))
     if has_ref:
         obs_numer_int = obs_num_l
         obs_denom_int = obs_n
     else:
-        obs_s1 = int(np.sum(s1_u_int))
-        obs_s2 = int(np.sum(s2_u_int))
+        obs_s1 = int(np.sum(s1_g_int))
+        obs_s2 = int(np.sum(s2_g_int))
         obs_denom_int = 2 * (obs_n * obs_s2 - obs_s1 * obs_s1)
         obs_numer_int = obs_num_l if constant_n else obs_num_l * (obs_n - 1)
 
@@ -4151,6 +4298,25 @@ def _count_exact_1d_below(
     return count
 
 
+def _active_units_and_weights(
+    idx: int,
+    w_batch: npt.NDArray | None,
+    valid_u: npt.NDArray[np.bool_],
+    cluster_ids: npt.NDArray[np.intp] | None,
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.float64]]:
+    """Return active pairable unit mask and float64 weights for resample/jackknife entry idx."""
+    if w_batch is None:
+        if cluster_ids is not None:
+            active = valid_u & (cluster_ids != idx)
+        else:
+            active = valid_u.copy()
+            active[idx] = False
+        return active, np.ones(int(np.count_nonzero(active)), dtype=np.float64)
+    w_row = w_batch[idx] if cluster_ids is None else w_batch[idx][cluster_ids]
+    active = (w_row > 0) & valid_u
+    return active, w_row[active].astype(np.float64, copy=False)
+
+
 def _refine_1d_ss_e(
     ss_e: npt.NDArray[np.float64],
     s2_star: npt.NDArray[np.float64],
@@ -4163,18 +4329,12 @@ def _refine_1d_ss_e(
     ss_u: npt.NDArray[np.float64],
     u_min: npt.NDArray[np.float64],
     u_max: npt.NDArray[np.float64],
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> None:
     """Resolve constant resamples and cancellation in 1D ss_e via parallel-axis decomposition."""
     suspect = np.flatnonzero(valid_n & ((num_star == 0.0) | (ss_e <= 1e-12 * s2_star)))
     for idx in suspect:
-        if w_batch is None:
-            active = valid_u.copy()
-            active[idx] = False
-            w_act = np.ones(int(np.count_nonzero(active)), dtype=np.float64)
-        else:
-            w_row = w_batch[idx]
-            active = (w_row > 0) & valid_u
-            w_act = w_row[active].astype(np.float64, copy=False)
+        active, w_act = _active_units_and_weights(int(idx), w_batch, valid_u, cluster_ids)
         if float(np.min(u_min[active])) == float(np.max(u_max[active])):
             ss_e[idx] = 0.0
         else:
@@ -4197,18 +4357,12 @@ def _refine_2d_ss_e(
     ss_pq_u: npt.NDArray[np.float64],
     u_rem_min: npt.NDArray[np.float64],
     u_rem_max: npt.NDArray[np.float64],
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> None:
     """Resolve constant-mod-U resamples and cancellation in 2D circular ss_e via parallel-axis decomposition."""
     suspect = np.flatnonzero(valid_n & ((num_star == 0.0) | (ss_e <= 1e-12 * r2_star)))
     for idx in suspect:
-        if w_batch is None:
-            active = valid_u.copy()
-            active[idx] = False
-            w_act = np.ones(int(np.count_nonzero(active)), dtype=np.float64)
-        else:
-            w_row = w_batch[idx]
-            active = (w_row > 0) & valid_u
-            w_act = w_row[active].astype(np.float64, copy=False)
+        active, w_act = _active_units_and_weights(int(idx), w_batch, valid_u, cluster_ids)
         if float(np.min(u_rem_min[active])) == float(np.max(u_rem_max[active])):
             ss_e[idx] = 0.0
         else:
@@ -4232,6 +4386,7 @@ def _eval_float_1d_stats(
     u_min: npt.NDArray[np.float64],
     u_max: npt.NDArray[np.float64],
     out_dtype: np.dtype,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> npt.NDArray:
     """Evaluate float64 1D squared bootstrap/jackknife alphas from stats = W @ U."""
     n_star = stats[:, 0]
@@ -4244,7 +4399,7 @@ def _eval_float_1d_stats(
     s1_star = stats[:, 2]
     s2_star = stats[:, 3]
     ss_e = np.where(valid_n, s2_star - (s1_star * s1_star) / safe_n, 0.0)
-    _refine_1d_ss_e(ss_e, s2_star, num_star, valid_n, w_batch, valid_u, m_u_f, mean_u, ss_u, u_min, u_max)
+    _refine_1d_ss_e(ss_e, s2_star, num_star, valid_n, w_batch, valid_u, m_u_f, mean_u, ss_u, u_min, u_max, cluster_ids)
     de_star = np.where(valid_n, (2.0 * ss_e) / (safe_n - 1.0), 0.0)
     valid_mask = valid_n & (de_star > 0.0)
     tiny = float(np.finfo(np.float64).tiny)
@@ -4305,9 +4460,12 @@ def _bootstrap_1d_squared_sparse(
     n_resamples: int,
     method: Literal["percentile", "bca", "basic", "normal"],
     rng: np.random.Generator,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
     """Matrix-free O(B*N) bootstrap engine for 1D squared metrics (interval & fixed-ref ordinal)."""
     n_units = obs.n_units
+    n_groups = n_clusters if n_clusters is not None else n_units
     n_values = len(obs.domain)
     u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
     has_ref = ref is not None
@@ -4317,7 +4475,7 @@ def _bootstrap_1d_squared_sparse(
     rank_spec: _Exact1DBootstrapSpec | None = None
     if exact_int_z is not None:
         alpha_spec = _prepare_exact_1d_bootstrap_spec(
-            u_p, v_p, c_p, m_u, valid_u, exact_int_z, d_mult, has_ref, dtype_dt
+            u_p, v_p, c_p, m_u, valid_u, exact_int_z, d_mult, has_ref, dtype_dt, cluster_ids, n_clusters
         )
         if method == "bca":
             rank_dt = np.result_type(dtype_dt, np.float64)
@@ -4325,15 +4483,15 @@ def _bootstrap_1d_squared_sparse(
                 alpha_spec
                 if rank_dt == dtype_dt
                 else _prepare_exact_1d_bootstrap_spec(
-                    u_p, v_p, c_p, m_u, valid_u, exact_int_z, d_mult, has_ref, rank_dt
+                    u_p, v_p, c_p, m_u, valid_u, exact_int_z, d_mult, has_ref, rank_dt, cluster_ids, n_clusters
                 )
             )
 
     if alpha_spec is not None and alpha_spec.alpha_exact:
-        return _run_exact_1d_bootstrap(alpha_spec, rank_spec, de_fixed, dtype_dt, n_units, n_resamples, method, rng)
+        return _run_exact_1d_bootstrap(alpha_spec, rank_spec, de_fixed, dtype_dt, n_groups, n_resamples, method, rng)
 
-    p_units = [1.0 / n_units] * n_units
-    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    p_groups = [1.0 / n_groups] * n_groups
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_groups, 1)))
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     n_below = 0
 
@@ -4372,14 +4530,15 @@ def _bootstrap_1d_squared_sparse(
     num_u = np.where(valid_u, 2.0 * (m_u_f / np.maximum(m_u_f - 1.0, 1.0)) * ss_u, 0.0)
     s2_u = ss_u + m_u_f * (mean_u * mean_u)
     unit_mat = np.column_stack([m_u_f, num_u, s1_u, s2_u])
+    group_mat = _aggregate_by_clusters(unit_mat, cluster_ids, n_groups) if cluster_ids is not None else unit_mat
     u_min, u_max = _sparse_unit_minmax(u_p, v_p, ys, n_units)
 
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
-        w_batch = rng.multinomial(n_units, p_units, size=end - start)
-        stats = w_batch.astype(np.float64, copy=False) @ unit_mat
+        w_batch = rng.multinomial(n_groups, p_groups, size=end - start)
+        stats = w_batch.astype(np.float64, copy=False) @ group_mat
         alpha_batch = _eval_float_1d_stats(
-            stats, w_batch, de_fixed_scaled, valid_u, m_u_f, mean_u, ss_u, u_min, u_max, dtype_dt
+            stats, w_batch, de_fixed_scaled, valid_u, m_u_f, mean_u, ss_u, u_min, u_max, dtype_dt, cluster_ids
         )
         alpha_star[start:end] = alpha_batch
         if rank_spec is not None:
@@ -4389,8 +4548,8 @@ def _bootstrap_1d_squared_sparse(
     if method == "bca":
         if rank_spec is None:
             obs_arr = _eval_float_1d_stats(
-                np.sum(unit_mat, axis=0, keepdims=True),
-                np.ones((1, n_units), dtype=np.int_),
+                np.sum(group_mat, axis=0, keepdims=True),
+                np.ones((1, n_groups), dtype=np.int_),
                 de_fixed_scaled,
                 valid_u,
                 m_u_f,
@@ -4399,15 +4558,26 @@ def _bootstrap_1d_squared_sparse(
                 u_min,
                 u_max,
                 dtype_dt,
+                cluster_ids,
             )
             obs_ref = obs_arr[0] if np.isfinite(obs_arr[0]) else obs_res.alpha
             valid_alphas = alpha_star[np.isfinite(alpha_star)]
             n_below = int(np.count_nonzero(valid_alphas < obs_ref))
-        j_stats = np.sum(unit_mat, axis=0) - unit_mat
+        j_stats = np.sum(group_mat, axis=0) - group_mat
         alpha_jack = _eval_float_1d_stats(
-            j_stats, None, de_fixed_scaled, valid_u, m_u_f, mean_u, ss_u, u_min, u_max, np.dtype(np.float64)
+            j_stats,
+            None,
+            de_fixed_scaled,
+            valid_u,
+            m_u_f,
+            mean_u,
+            ss_u,
+            u_min,
+            u_max,
+            np.dtype(np.float64),
+            cluster_ids,
         )
-    return alpha_star, n_below, alpha_jack, m_u_f
+    return alpha_star, n_below, alpha_jack, group_mat[:, 0]
 
 
 def _eval_float_2d_circular_stats(
@@ -4422,6 +4592,7 @@ def _eval_float_2d_circular_stats(
     u_rem_min: npt.NDArray[np.float64],
     u_rem_max: npt.NDArray[np.float64],
     out_dtype: np.dtype,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
 ) -> npt.NDArray:
     """Evaluate float64 2D unit-circle bootstrap/jackknife alphas from stats = W @ U."""
     n_star = stats[:, 0]
@@ -4436,7 +4607,19 @@ def _eval_float_2d_circular_stats(
     r2_star = stats[:, 4]
     ss_e = np.where(valid_n, r2_star - (p1_star * p1_star + q1_star * q1_star) / safe_n, 0.0)
     _refine_2d_ss_e(
-        ss_e, r2_star, num_star, valid_n, w_batch, valid_u, m_u_f, mean_p_u, mean_q_u, ss_pq_u, u_rem_min, u_rem_max
+        ss_e,
+        r2_star,
+        num_star,
+        valid_n,
+        w_batch,
+        valid_u,
+        m_u_f,
+        mean_p_u,
+        mean_q_u,
+        ss_pq_u,
+        u_rem_min,
+        u_rem_max,
+        cluster_ids,
     )
     de_star = np.where(valid_n, 0.5 * ss_e / (safe_n - 1.0), 0.0)
     valid_mask = valid_n & (de_star > 0.0)
@@ -4455,9 +4638,12 @@ def _bootstrap_circular_sparse(
     n_resamples: int,
     method: Literal["percentile", "bca", "basic", "normal"],
     rng: np.random.Generator,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
     """Matrix-free O(B*N) bootstrap engine for circular metric via 2D unit-circle variance."""
     n_units = obs.n_units
+    n_groups = n_clusters if n_clusters is not None else n_units
     n_values = len(obs.domain)
     u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
 
@@ -4501,26 +4687,20 @@ def _bootstrap_circular_sparse(
     num_u = np.where(valid_u, 0.5 * (m_u_f / np.maximum(m_u_f - 1.0, 1.0)) * ss_pq_u, 0.0)
     r2_u = ss_pq_u + m_u_f * (mean_p_u * mean_p_u + mean_q_u * mean_q_u)
     unit_mat = np.column_stack([m_u_f, num_u, p1_u, q1_u, r2_u])
+    group_mat = _aggregate_by_clusters(unit_mat, cluster_ids, n_groups) if cluster_ids is not None else unit_mat
     u_rem_min, u_rem_max = _sparse_unit_minmax(u_p, v_p, rem_rel, n_units)
     de_fixed = float(obs_res.d_e) if ref is not None else None
 
-    p_units = [1.0 / n_units] * n_units
-    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    p_groups = [1.0 / n_groups] * n_groups
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_groups, 1)))
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
-        w_batch = rng.multinomial(n_units, p_units, size=end - start)
-        stats = w_batch.astype(np.float64, copy=False) @ unit_mat
+        w_batch = rng.multinomial(n_groups, p_groups, size=end - start)
+        stats = w_batch.astype(np.float64, copy=False) @ group_mat
         alpha_star[start:end] = _eval_float_2d_circular_stats(
-            stats, w_batch, de_fixed, valid_u, m_u_f, mean_p_u, mean_q_u, ss_pq_u, u_rem_min, u_rem_max, dtype_dt
-        )
-
-    n_below = 0
-    alpha_jack: npt.NDArray | None = None
-    if method == "bca":
-        obs_arr = _eval_float_2d_circular_stats(
-            np.sum(unit_mat, axis=0, keepdims=True),
-            np.ones((1, n_units), dtype=np.int_),
+            stats,
+            w_batch,
             de_fixed,
             valid_u,
             m_u_f,
@@ -4530,11 +4710,30 @@ def _bootstrap_circular_sparse(
             u_rem_min,
             u_rem_max,
             dtype_dt,
+            cluster_ids,
+        )
+
+    n_below = 0
+    alpha_jack: npt.NDArray | None = None
+    if method == "bca":
+        obs_arr = _eval_float_2d_circular_stats(
+            np.sum(group_mat, axis=0, keepdims=True),
+            np.ones((1, n_groups), dtype=np.int_),
+            de_fixed,
+            valid_u,
+            m_u_f,
+            mean_p_u,
+            mean_q_u,
+            ss_pq_u,
+            u_rem_min,
+            u_rem_max,
+            dtype_dt,
+            cluster_ids,
         )
         obs_ref = obs_arr[0] if np.isfinite(obs_arr[0]) else obs_res.alpha
         valid_alphas = alpha_star[np.isfinite(alpha_star)]
         n_below = int(np.count_nonzero(valid_alphas < obs_ref))
-        j_stats = np.sum(unit_mat, axis=0) - unit_mat
+        j_stats = np.sum(group_mat, axis=0) - group_mat
         alpha_jack = _eval_float_2d_circular_stats(
             j_stats,
             None,
@@ -4547,8 +4746,9 @@ def _bootstrap_circular_sparse(
             u_rem_min,
             u_rem_max,
             np.dtype(np.float64),
+            cluster_ids,
         )
-    return alpha_star, n_below, alpha_jack, m_u_f
+    return alpha_star, n_below, alpha_jack, group_mat[:, 0]
 
 
 def _interval_y_and_exact_z(
@@ -4672,12 +4872,17 @@ def _prepare_exact_nominal_spec(
     n_values: int,
     has_ref: bool,
     spec_dt: np.dtype,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> _ExactNominalBootstrapSpec | None:
     """Build exact integer-scaled nominal bootstrap terms if worst-case resamples stay exact in spec_dt."""
     n_units = len(m_u)
+    n_groups = n_clusters if n_clusters is not None else n_units
     valid_idx = np.flatnonzero(valid_u)
+    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
+    den_g_int = _aggregate_by_clusters(den_u_int, cluster_ids, n_groups) if cluster_ids is not None else den_u_int
     max_m = int(np.max(m_u[valid_idx]))
-    max_n = n_units * max_m
+    max_n = n_groups * int(np.max(den_g_int))
     max_exact = _max_exact_int(spec_dt)
     if max_m > (1 << 30) or max_n > max_exact or (not has_ref and max_n * max_n > max_exact):
         return None
@@ -4689,10 +4894,16 @@ def _prepare_exact_nominal_spec(
     np.add.at(unit_dis_int, grp_u, grp_c * (m_u[grp_u] - grp_c))
     scale_arr_int = np.zeros(n_units, dtype=np.int64)
     scale_arr_int[valid_idx] = scale_l // (m_u[valid_idx] - 1)
-    max_num_u_l = max(int(unit_dis_int[u]) * int(scale_arr_int[u]) for u in valid_idx)
-    max_num_l = n_units * max_num_u_l
+    num_u_l_py = [int(unit_dis_int[u]) * int(scale_arr_int[u]) if valid_u[u] else 0 for u in range(n_units)]
+    if cluster_ids is not None:
+        num_g_l_py = [0] * n_groups
+        for u, g in enumerate(cluster_ids.tolist()):
+            num_g_l_py[g] += num_u_l_py[u]
+    else:
+        num_g_l_py = num_u_l_py
+    max_num_l = n_groups * max(num_g_l_py)
 
-    constant_n = bool(np.all(m_u == m_u[0]))
+    constant_n = bool(np.all(den_g_int == den_g_int[0]))
     if has_ref:
         max_ratio_num = max_num_l
         max_ratio_den = max_n
@@ -4706,10 +4917,9 @@ def _prepare_exact_nominal_spec(
     if max_ratio_num > max_exact or max_ratio_den > max_exact:
         return None
 
-    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
-    num_u_scaled = unit_dis_int.astype(spec_dt) * scale_arr_int.astype(spec_dt)
-    obs_num_l = int(np.sum(num_u_scaled))
-    obs_n = int(np.sum(den_u_int))
+    num_g_scaled = np.array(num_g_l_py, dtype=spec_dt)
+    obs_num_l = sum(num_g_l_py)
+    obs_n = int(np.sum(den_g_int))
     if has_ref:
         obs_numer_int = obs_num_l
         obs_denom_int = obs_n
@@ -4730,8 +4940,8 @@ def _prepare_exact_nominal_spec(
         dtype=spec_dt,
         scale_l=scale_l,
         constant_n=constant_n,
-        den_u=den_u_int.astype(spec_dt),
-        num_u_scaled=num_u_scaled,
+        den_u=den_g_int.astype(spec_dt),
+        num_u_scaled=num_g_scaled,
         obs_numer_int=obs_numer_int,
         obs_denom_int=obs_denom_int,
         obs_ratio=obs_ratio,
@@ -4868,6 +5078,23 @@ def _eval_float_nominal_batch(
     return np.where(valid_mask, dtype_dt.type(1.0) - ratios.astype(dtype_dt), np.nan)
 
 
+def _aggregate_nominal_entries_by_clusters(
+    grp_u: npt.NDArray[np.intp],
+    grp_v: npt.NDArray[np.intp],
+    grp_c_f: npt.NDArray[np.float64],
+    cluster_ids: npt.NDArray[np.intp],
+    n_values: int,
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], npt.NDArray[np.float64]]:
+    """Sum sparse (unit, category, count) entries into unique (cluster, category, count) entries."""
+    g_raw = cluster_ids[grp_u]
+    keys = g_raw.astype(np.int64) * np.int64(n_values) + grp_v.astype(np.int64)
+    uniq_keys, inv = np.unique(keys, return_inverse=True)
+    c_agg = np.asarray(np.bincount(inv, weights=grp_c_f, minlength=len(uniq_keys)), dtype=np.float64)
+    g_out = (uniq_keys // np.int64(n_values)).astype(np.intp, copy=False)
+    v_out = (uniq_keys % np.int64(n_values)).astype(np.intp, copy=False)
+    return g_out, v_out, c_agg
+
+
 def _bootstrap_nominal_sparse(
     obs: _SparseRatings,
     has_ref: bool,
@@ -4876,9 +5103,12 @@ def _bootstrap_nominal_sparse(
     n_resamples: int,
     method: Literal["percentile", "bca", "basic", "normal"],
     rng: np.random.Generator,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
     """Matrix-free bootstrap engine for nominal metric using singleton-unit + shared-category decomposition."""
     n_units = obs.n_units
+    n_groups = n_clusters if n_clusters is not None else n_units
     n_values = len(obs.domain)
     u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
     if c_p is not None:
@@ -4895,38 +5125,52 @@ def _bootstrap_nominal_sparse(
         np.bincount(grp_u, weights=grp_c_f * (m_u_f[grp_u] - grp_c_f), minlength=n_units), dtype=np.float64
     )
     num_u_f = np.where(valid_u, unit_dis_f / np.maximum(m_u_f - 1.0, 1.0), 0.0)
-    part = _partition_nominal_categories(grp_u, grp_v, grp_c_f, n_units, n_values)
+
+    if cluster_ids is not None:
+        m_g_f = _aggregate_by_clusters(m_u_f, cluster_ids, n_groups)
+        num_g_f = _aggregate_by_clusters(num_u_f, cluster_ids, n_groups)
+        valid_g = m_g_f > 0.0
+        grp_g, grp_v_g, grp_c_g_f = _aggregate_nominal_entries_by_clusters(grp_u, grp_v, grp_c_f, cluster_ids, n_values)
+    else:
+        m_g_f, num_g_f, valid_g = m_u_f, num_u_f, valid_u
+        grp_g, grp_v_g, grp_c_g_f = grp_u, grp_v, grp_c_f
+
+    part = _partition_nominal_categories(grp_g, grp_v_g, grp_c_g_f, n_groups, n_values)
     de_fixed_dt = obs_res.d_e if has_ref else None
     de_fixed_f = float(obs_res.d_e) if has_ref else None
 
-    alpha_spec = _prepare_exact_nominal_spec(grp_u, grp_v, grp_c, m_u, valid_u, n_values, has_ref, dtype_dt)
+    alpha_spec = _prepare_exact_nominal_spec(
+        grp_u, grp_v, grp_c, m_u, valid_u, n_values, has_ref, dtype_dt, cluster_ids, n_clusters
+    )
     rank_spec: _ExactNominalBootstrapSpec | None = None
     if method == "bca":
         rank_dt = np.result_type(dtype_dt, np.float64)
         rank_spec = (
             alpha_spec
             if rank_dt == dtype_dt
-            else _prepare_exact_nominal_spec(grp_u, grp_v, grp_c, m_u, valid_u, n_values, has_ref, rank_dt)
+            else _prepare_exact_nominal_spec(
+                grp_u, grp_v, grp_c, m_u, valid_u, n_values, has_ref, rank_dt, cluster_ids, n_clusters
+            )
         )
 
     use_exact = alpha_spec is not None and alpha_spec.alpha_exact
-    per_resample = n_units + (part.n_shared if part.nv_shared_f is not None else 0)
+    per_resample = n_groups + (part.n_shared if part.nv_shared_f is not None else 0)
     batch_size = min(n_resamples, max(1, 1_000_000 // max(per_resample, 1)))
-    p_units = [1.0 / n_units] * n_units
+    p_groups = [1.0 / n_groups] * n_groups
     safe_de_min = dtype_dt.type(np.finfo(dtype_dt).tiny)
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     n_below = 0
 
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
-        w_batch = rng.multinomial(n_units, p_units, size=end - start)
+        w_batch = rng.multinomial(n_groups, p_groups, size=end - start)
         if use_exact:
             assert alpha_spec is not None
             alpha_batch, num_l, n_s, e_d = _eval_exact_nominal_batch(
                 w_batch, alpha_spec, part, de_fixed_dt, safe_de_min
             )
         else:
-            alpha_batch = _eval_float_nominal_batch(w_batch, m_u_f, num_u_f, valid_u, part, de_fixed_f, dtype_dt)
+            alpha_batch = _eval_float_nominal_batch(w_batch, m_g_f, num_g_f, valid_g, part, de_fixed_f, dtype_dt)
             num_l = n_s = e_d = None
         alpha_star[start:end] = alpha_batch
         if rank_spec is not None:
@@ -4946,12 +5190,12 @@ def _bootstrap_nominal_sparse(
     if method == "bca":
         if rank_spec is None:
             obs_arr = _eval_float_nominal_batch(
-                np.ones((1, n_units), dtype=np.int_), m_u_f, num_u_f, valid_u, part, de_fixed_f, dtype_dt
+                np.ones((1, n_groups), dtype=np.int_), m_g_f, num_g_f, valid_g, part, de_fixed_f, dtype_dt
             )
             obs_ref = obs_arr[0] if np.isfinite(obs_arr[0]) else obs_res.alpha
             n_below = int(np.count_nonzero(alpha_star[np.isfinite(alpha_star)] < obs_ref))
-        alpha_jack = _nominal_jackknife(grp_u, grp_v, grp_c_f, m_u_f, num_u_f, valid_u, part, de_fixed_f, n_values)
-    return alpha_star, n_below, alpha_jack, m_u_f
+        alpha_jack = _nominal_jackknife(grp_g, grp_v_g, grp_c_g_f, m_g_f, num_g_f, valid_g, part, de_fixed_f, n_values)
+    return alpha_star, n_below, alpha_jack, m_g_f
 
 
 def _eval_ordinal_exact_resample(
@@ -5054,14 +5298,17 @@ def _run_ordinal_exact_bootstrap(
     n_resamples: int,
     method: Literal["percentile", "bca", "basic", "normal"],
     rng: np.random.Generator,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> tuple[npt.NDArray, int, npt.NDArray | None]:
     """Run exact integer ordinal bootstrap resamples and optional BCa jackknife."""
+    n_groups = n_clusters if n_clusters is not None else n_units
     m_u_valid_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
     scale_arr_int = np.zeros(n_units, dtype=np.int64)
     scale_arr_int[valid_idx] = scale_l // (m_u[valid_idx] - 1)
     max_exact = _max_exact_int(dtype_dt)
-    p_units = [1.0 / n_units] * n_units
-    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    p_groups = [1.0 / n_groups] * n_groups
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_groups, 1)))
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     n_below = 0
 
@@ -5082,10 +5329,11 @@ def _run_ordinal_exact_bootstrap(
         )
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
-        w_batch = rng.multinomial(n_units, p_units, size=end - start).astype(np.int64, copy=False)
+        w_batch = rng.multinomial(n_groups, p_groups, size=end - start).astype(np.int64, copy=False)
         for i in range(end - start):
+            w_u = w_batch[i] if cluster_ids is None else w_batch[i][cluster_ids]
             a_val, r_num, r_den = _eval_ordinal_exact_resample(
-                w_batch[i],
+                w_u,
                 u_p,
                 v_p,
                 c_p,
@@ -5103,16 +5351,19 @@ def _run_ordinal_exact_bootstrap(
 
     alpha_jack: npt.NDArray | None = None
     if method == "bca":
-        alpha_jack = np.empty(n_units, dtype=np.float64)
+        alpha_jack = np.empty(n_groups, dtype=np.float64)
         w_j = np.ones(n_units, dtype=np.int64)
         f64_dt = np.dtype(np.float64)
         f64_max = _max_exact_int(f64_dt)
-        for u in range(n_units):
-            w_j[u] = 0
-            alpha_jack[u], _, _ = _eval_ordinal_exact_resample(
-                w_j, u_p, v_p, c_p, m_u_valid_int, scale_arr_int, scale_l, n_units, n_values, f64_dt, f64_max
+        for g in range(n_groups):
+            w_drop = (cluster_ids != g).astype(np.int64) if cluster_ids is not None else w_j
+            if cluster_ids is None:
+                w_j[g] = 0
+            alpha_jack[g], _, _ = _eval_ordinal_exact_resample(
+                w_drop, u_p, v_p, c_p, m_u_valid_int, scale_arr_int, scale_l, n_units, n_values, f64_dt, f64_max
             )
-            w_j[u] = 1
+            if cluster_ids is None:
+                w_j[g] = 1
     return alpha_star, n_below, alpha_jack
 
 
@@ -5122,19 +5373,25 @@ def _bootstrap_ordinal_sparse(
     n_resamples: int,
     method: Literal["percentile", "bca", "basic", "normal"],
     rng: np.random.Generator,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> tuple[npt.NDArray, int, npt.NDArray | None, npt.NDArray]:
     """Matrix-free O(B*(nnz + V)) bootstrap engine for marginal-dependent ordinal metric."""
     n_units = obs.n_units
+    n_groups = n_clusters if n_clusters is not None else n_units
     n_values = len(obs.domain)
     u_p, v_p, c_p, m_u, valid_u = _sparse_unit_entries(obs)
     valid_idx = np.flatnonzero(valid_u)
     m_u_f = np.where(valid_u, m_u, 0).astype(np.float64)
+    den_g_f = _aggregate_by_clusters(m_u_f, cluster_ids, n_groups) if cluster_ids is not None else m_u_f
     safe_m_u = np.where(valid_u, m_u_f, 1.0)
     m_scale = np.where(valid_u, m_u_f / np.maximum(m_u_f - 1.0, 1.0), 0.0)
     c_p_f = c_p.astype(np.float64) if c_p is not None else None
 
+    den_u_int = np.where(valid_u, m_u, 0).astype(np.int64, copy=False)
+    den_g_int = _aggregate_by_clusters(den_u_int, cluster_ids, n_groups) if cluster_ids is not None else den_u_int
     max_m = int(np.max(m_u[valid_idx]))
-    max_n = n_units * max_m
+    max_n = n_groups * int(np.max(den_g_int))
     scale_l = _bounded_lcm(m_u[valid_idx] - 1, _max_exact_int(np.result_type(dtype_dt, np.float64)))
     use_exact = (
         scale_l is not None
@@ -5146,12 +5403,26 @@ def _bootstrap_ordinal_sparse(
     if use_exact:
         assert scale_l is not None
         alpha_star, n_below, alpha_jack = _run_ordinal_exact_bootstrap(
-            u_p, v_p, c_p, m_u, valid_u, valid_idx, scale_l, n_units, n_values, dtype_dt, n_resamples, method, rng
+            u_p,
+            v_p,
+            c_p,
+            m_u,
+            valid_u,
+            valid_idx,
+            scale_l,
+            n_units,
+            n_values,
+            dtype_dt,
+            n_resamples,
+            method,
+            rng,
+            cluster_ids,
+            n_clusters,
         )
-        return alpha_star, n_below, alpha_jack, m_u_f
+        return alpha_star, n_below, alpha_jack, den_g_f
 
-    p_units = [1.0 / n_units] * n_units
-    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_units, 1)))
+    p_groups = [1.0 / n_groups] * n_groups
+    batch_size = min(n_resamples, max(1, 1_000_000 // max(n_groups, 1)))
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     n_below = 0
     obs_ratio_f = np.nan
@@ -5171,26 +5442,30 @@ def _bootstrap_ordinal_sparse(
         )
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
-        w_batch_f = rng.multinomial(n_units, p_units, size=end - start).astype(np.float64, copy=False)
+        w_batch_f = rng.multinomial(n_groups, p_groups, size=end - start).astype(np.float64, copy=False)
         for i in range(end - start):
+            w_u_f = w_batch_f[i] if cluster_ids is None else w_batch_f[i][cluster_ids]
             a_val, r_val = _eval_ordinal_float_resample(
-                w_batch_f[i], u_p, v_p, c_p_f, m_u_f, safe_m_u, m_scale, valid_u, n_units, n_values, dtype_dt
+                w_u_f, u_p, v_p, c_p_f, m_u_f, safe_m_u, m_scale, valid_u, n_units, n_values, dtype_dt
             )
             alpha_star[start + i] = a_val
             if method == "bca" and np.isfinite(a_val) and r_val > obs_ratio_f:
                 n_below += 1
     alpha_jack = None
     if method == "bca":
-        alpha_jack = np.empty(n_units, dtype=np.float64)
+        alpha_jack = np.empty(n_groups, dtype=np.float64)
         w_jf = np.ones(n_units, dtype=np.float64)
         f64_dt = np.dtype(np.float64)
-        for u in range(n_units):
-            w_jf[u] = 0.0
-            alpha_jack[u], _ = _eval_ordinal_float_resample(
-                w_jf, u_p, v_p, c_p_f, m_u_f, safe_m_u, m_scale, valid_u, n_units, n_values, f64_dt
+        for g in range(n_groups):
+            w_drop_f = (cluster_ids != g).astype(np.float64) if cluster_ids is not None else w_jf
+            if cluster_ids is None:
+                w_jf[g] = 0.0
+            alpha_jack[g], _ = _eval_ordinal_float_resample(
+                w_drop_f, u_p, v_p, c_p_f, m_u_f, safe_m_u, m_scale, valid_u, n_units, n_values, f64_dt
             )
-            w_jf[u] = 1.0
-    return alpha_star, n_below, alpha_jack, m_u_f
+            if cluster_ids is None:
+                w_jf[g] = 1.0
+    return alpha_star, n_below, alpha_jack, den_g_f
 
 
 def _resolve_matrix_free_bootstrap_kind(
@@ -5237,6 +5512,8 @@ def _try_bootstrap_ci_matrix_free(
     all_value_counts: Any,
     random_coincidences: Any,
     return_distribution: bool,
+    cluster_ids: npt.NDArray[np.intp] | None = None,
+    n_clusters: int | None = None,
 ) -> BootstrapResult | None:
     """Compute bootstrap_ci without (N, V) or (V, V) matrices for eligible metrics, or return None."""
     has_ref = all_rel_arr is not None or all_value_counts is not None
@@ -5261,12 +5538,23 @@ def _try_bootstrap_ci_matrix_free(
 
     if kind == "nominal":
         alpha_star, n_below, alpha_jack, den_u = _bootstrap_nominal_sparse(
-            obs_sparse, has_ref, obs_res, dtype_dt, n_resamples, method, rng
+            obs_sparse, has_ref, obs_res, dtype_dt, n_resamples, method, rng, cluster_ids, n_clusters
         )
     elif kind == "interval":
         y_domain, d_mult, exact_int_z = _interval_y_and_exact_z(domain, dtype_dt)
         alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
-            obs_sparse, ref_sparse, y_domain, d_mult, exact_int_z, obs_res, dtype_dt, n_resamples, method, rng
+            obs_sparse,
+            ref_sparse,
+            y_domain,
+            d_mult,
+            exact_int_z,
+            obs_res,
+            dtype_dt,
+            n_resamples,
+            method,
+            rng,
+            cluster_ids,
+            n_clusters,
         )
     elif kind == "ordinal":
         if ref_sparse is not None:
@@ -5275,17 +5563,28 @@ def _try_bootstrap_ci_matrix_free(
             y_domain = np.cumsum(n_v_e_f64) - 0.5 * n_v_e_f64
             exact_two_r = (2 * np.cumsum(n_v_e_int) - n_v_e_int).astype(np.int64) if n_v_e_int is not None else None
             alpha_star, n_below, alpha_jack, den_u = _bootstrap_1d_squared_sparse(
-                obs_sparse, ref_sparse, y_domain, 2, exact_two_r, obs_res, dtype_dt, n_resamples, method, rng
+                obs_sparse,
+                ref_sparse,
+                y_domain,
+                2,
+                exact_two_r,
+                obs_res,
+                dtype_dt,
+                n_resamples,
+                method,
+                rng,
+                cluster_ids,
+                n_clusters,
             )
         else:
             alpha_star, n_below, alpha_jack, den_u = _bootstrap_ordinal_sparse(
-                obs_sparse, dtype_dt, n_resamples, method, rng
+                obs_sparse, dtype_dt, n_resamples, method, rng, cluster_ids, n_clusters
             )
     else:
         assert circ_u is not None
         u_f, u_int = circ_u
         alpha_star, n_below, alpha_jack, den_u = _bootstrap_circular_sparse(
-            obs_sparse, ref_sparse, u_f, u_int, obs_res, dtype_dt, n_resamples, method, rng
+            obs_sparse, ref_sparse, u_f, u_int, obs_res, dtype_dt, n_resamples, method, rng, cluster_ids, n_clusters
         )
 
     return _finalize_bootstrap_result(
@@ -5323,6 +5622,8 @@ def bootstrap_ci(  # noqa: C901
     coder_col: Any = _DEFAULT_COL,
     unit_col: Any = _DEFAULT_COL,
     value_col: Any = _DEFAULT_COL,
+    clusters: Any = None,
+    cluster_col: Any = _DEFAULT_COL,
 ) -> BootstrapResult:
     """Compute bootstrap confidence intervals and statistical significance test for Krippendorff's alpha.
 
@@ -5391,6 +5692,18 @@ def bootstrap_ci(  # noqa: C901
     value_col : hashable, optional
         Column name or index identifying assigned ratings in a long/tidy tabular `reliability_data`.
         Must be specified together with `coder_col` and `unit_col`.
+    clusters : array_like or Mapping, optional
+        Cluster assignments for cluster-robust (block) bootstrapping. When provided, whole
+        clusters of units are resampled with replacement (and BCa uses leave-one-cluster-out
+        jackknife). Accepts a 1D sequence of length `N` (one cluster label per unit) for 2D
+        arrays, DataFrames, tensors, or `value_counts`, or a `{unit_id: cluster_id}` mapping for
+        dict-of-dicts / tidy tables (or integer-indexed units). Must contain at least 2 distinct
+        non-missing clusters. Cannot be combined with `cluster_col`.
+    cluster_col : hashable, optional
+        Column name or index identifying each unit's cluster in a long/tidy tabular
+        `reliability_data`. Must be specified together with `coder_col`, `unit_col`, and
+        `value_col`. Every row for the same unit must share the same non-missing cluster label.
+        Cannot be combined with `clusters`.
 
     Returns
     -------
@@ -5440,6 +5753,18 @@ def bootstrap_ci(  # noqa: C901
     if np.issubdtype(dtype_dt, np.complexfloating):
         raise ValueError("bootstrap_ci does not support complex dtypes.")
 
+    if cluster_col is not _DEFAULT_COL:
+        if clusters is not None:
+            raise ValueError("Cannot provide both clusters and cluster_col.")
+        if coder_col is _DEFAULT_COL or unit_col is _DEFAULT_COL or value_col is _DEFAULT_COL:
+            raise ValueError("cluster_col can only be used together with coder_col, unit_col, and value_col.")
+        if reliability_data is None:
+            raise ValueError("A tabular dataset must be provided as reliability_data when specifying column names.")
+        reliability_data, clusters = _extract_table_cluster_map(
+            reliability_data, coder_col, unit_col, value_col, cluster_col
+        )
+        coder_col, unit_col, value_col = "__coder", "__unit", "__value"
+
     obs_sparse, all_rel_arr, raw_vc = _prepare_sparse_data_and_domain(
         reliability_data=reliability_data,
         value_counts=value_counts,
@@ -5456,6 +5781,10 @@ def bootstrap_ci(  # noqa: C901
     domain = obs_sparse.domain
 
     _validate_metric_domain(domain, level_of_measurement)
+
+    cluster_info = _resolve_cluster_ids(obs_sparse.n_units, obs_sparse.unit_keys, clusters)
+    cluster_ids = cluster_info[0] if cluster_info is not None else None
+    n_clusters = cluster_info[1] if cluster_info is not None else None
 
     if all_value_counts is not None:
         all_value_counts = _validate_value_counts_array(all_value_counts, "all_value_counts")
@@ -5477,6 +5806,8 @@ def bootstrap_ci(  # noqa: C901
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
         return_distribution=return_distribution,
+        cluster_ids=cluster_ids,
+        n_clusters=n_clusters,
     )
     if fast_boot is not None:
         return fast_boot
@@ -5502,6 +5833,7 @@ def bootstrap_ci(  # noqa: C901
     distance_metric = _distance_metric(level_of_measurement)
 
     n_units, v_domain_len = counts.shape
+    n_groups = n_clusters if n_clusters is not None else n_units
     counts_float = counts.astype(dtype_dt, copy=False)
     pairable = counts.sum(axis=1)
     valid_units = pairable >= 2
@@ -5513,6 +5845,8 @@ def bootstrap_ci(  # noqa: C901
     )
     den_u = np.where(valid_units, pairable, 0).astype(dtype_dt, copy=False)
     nv_matrix = np.where(valid_units[:, np.newaxis], counts_float, dtype_dt.type(0.0))
+    den_g = _aggregate_by_clusters(den_u, cluster_ids, n_groups) if cluster_ids is not None else den_u
+    nv_g = _aggregate_by_clusters(nv_matrix, cluster_ids, n_groups) if cluster_ids is not None else nv_matrix
 
     is_marginal_dep = de_fixed is None and _is_metric_marginal_dependent(level_of_measurement)
 
@@ -5529,17 +5863,22 @@ def bootstrap_ci(  # noqa: C901
         d: npt.NDArray | None = _distances(domain, distance_metric, dist_n_v, dtype=dtype_dt)
         diag_d: npt.NDArray | None = np.diag(d)
         wd = weights @ d.T
-        num_u: npt.NDArray | None = np.sum(counts_float * wd, axis=1) - np.sum(weights * diag_d, axis=1)
-        alpha_spec = _prepare_exact_bootstrap_spec(counts, pairable, valid_units, d, has_ref, dtype_dt)
+        num_u_raw_fl: npt.NDArray = np.sum(counts_float * wd, axis=1) - np.sum(weights * diag_d, axis=1)
+        num_g: npt.NDArray | None = (
+            _aggregate_by_clusters(num_u_raw_fl, cluster_ids, n_groups) if cluster_ids is not None else num_u_raw_fl
+        )
+        alpha_spec = _prepare_exact_bootstrap_spec(
+            counts, pairable, valid_units, d, has_ref, dtype_dt, cluster_ids, n_clusters
+        )
     else:
         d = None
         diag_d = None
-        num_u = None
+        num_g = None
         alpha_spec = None
 
     rng = _get_rng(random_state)
-    p_units = [1.0 / n_units] * n_units
-    per_resample = n_units + (v_domain_len * v_domain_len if is_marginal_dep else v_domain_len)
+    p_groups = [1.0 / n_groups] * n_groups
+    per_resample = n_groups + (v_domain_len * v_domain_len if is_marginal_dep else v_domain_len)
     batch_size = min(n_resamples, max(1, 1_000_000 // max(per_resample, 1)))
 
     diag_idx = np.arange(v_domain_len) if is_marginal_dep else None
@@ -5552,7 +5891,9 @@ def bootstrap_ci(  # noqa: C901
     if is_marginal_dep:
         assert diag_idx is not None
         max_exact_dt = _max_exact_int(dtype_dt)
-        max_n_md = n_units * int(np.max(pairable[valid_units]))
+        den_u_int = np.where(valid_units, pairable, 0).astype(np.int64, copy=False)
+        den_g_int = _aggregate_by_clusters(den_u_int, cluster_ids, n_groups) if cluster_ids is not None else den_u_int
+        max_n_md = n_groups * int(np.max(den_g_int))
         cand_l_md = _bounded_lcm(pairable[valid_units] - 1, max_exact_dt)
         if cand_l_md is not None and cand_l_md * max_n_md <= max_exact_dt:
             scale_md = np.where(valid_units, cand_l_md // np.maximum(pairable - 1, 1), 0).astype(dtype_dt, copy=False)
@@ -5590,19 +5931,22 @@ def bootstrap_ci(  # noqa: C901
                 random_coincidences=random_coincidences,
             )
             d_rank = _distances(domain, distance_metric, dist_n_v_rank, dtype=rank_dtype)
-            rank_spec = _prepare_exact_bootstrap_spec(counts, pairable, valid_units, d_rank, has_ref, rank_dtype)
+            rank_spec = _prepare_exact_bootstrap_spec(
+                counts, pairable, valid_units, d_rank, has_ref, rank_dtype, cluster_ids, n_clusters
+            )
 
     n_below = 0
     alpha_star = np.empty(n_resamples, dtype=dtype_dt)
     for start in range(0, n_resamples, batch_size):
         end = min(start + batch_size, n_resamples)
         b_count = end - start
-        w_batch = rng.multinomial(n_units, p_units, size=b_count)
+        w_batch = rng.multinomial(n_groups, p_groups, size=b_count)
 
         if is_marginal_dep:
             assert diag_idx is not None
             for i in range(b_count):
-                w_i = w_batch[i].astype(dtype_dt, copy=False)
+                w_row = w_batch[i] if cluster_ids is None else w_batch[i][cluster_ids]
+                w_i = w_row.astype(dtype_dt, copy=False)
                 a_val, ratio_val = _eval_marginal_dep_resample(
                     w_i,
                     counts_float,
@@ -5621,12 +5965,12 @@ def bootstrap_ci(  # noqa: C901
                     n_below += 1
         else:
             w_batch_fl = w_batch.astype(dtype_dt, copy=False)
-            assert num_u is not None and d is not None and diag_d is not None
+            assert num_g is not None and d is not None and diag_d is not None
             alpha_batch, num_star_l, n_star, e_denom = _eval_non_marginal_batch(
                 w_batch_fl,
-                num_u,
-                den_u,
-                nv_matrix,
+                num_g,
+                den_g,
+                nv_g,
                 d,
                 diag_d,
                 de_fixed,
@@ -5650,12 +5994,12 @@ def bootstrap_ci(  # noqa: C901
                 )
 
     if method == "bca" and not is_marginal_dep and rank_spec is None:
-        assert num_u is not None and d is not None and diag_d is not None
+        assert num_g is not None and d is not None and diag_d is not None
         obs_boot_arr, _, _, _ = _eval_non_marginal_batch(
-            np.ones((1, n_units), dtype=dtype_dt),
-            num_u,
-            den_u,
-            nv_matrix,
+            np.ones((1, n_groups), dtype=dtype_dt),
+            num_g,
+            den_g,
+            nv_g,
             d,
             diag_d,
             de_fixed,
@@ -5674,9 +6018,9 @@ def bootstrap_ci(  # noqa: C901
         method=method,
         alternative_threshold=alternative_threshold,
         return_distribution=return_distribution,
-        den_u=den_u,
-        num_u=num_u,
-        nv_matrix=nv_matrix,
+        den_u=den_g,
+        num_u=num_g,
+        nv_matrix=nv_g,
         d=d,
         de_fixed=de_fixed,
         domain=domain,
@@ -5685,4 +6029,5 @@ def bootstrap_ci(  # noqa: C901
         weights=weights,
         dtype_dt=dtype_dt,
         is_marginal_dep=is_marginal_dep,
+        cluster_ids=cluster_ids,
     )
