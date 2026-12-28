@@ -183,12 +183,17 @@ def _ordinal_metric(
     dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
 ) -> npt.NDArray[MetricResultScalarType]:
     """Metric for ordinal data."""
+    dt = np.dtype(dtype)
+    n_v_typed = n_v.astype(dt, copy=False)
     i1, i2 = np.minimum(i1, i2), np.maximum(i1, i2)
 
     ranges = np.dstack((i1, i2 + 1))
-    sums_between_indices = np.add.reduceat(np.append(n_v, 0), ranges.reshape(-1))[::2].reshape(*i1.shape)
+    padded_n_v = np.concatenate((n_v_typed, np.zeros(1, dtype=dt)))
+    sums_between_indices = np.add.reduceat(padded_n_v, ranges.reshape(-1))[::2].reshape(*i1.shape)
 
-    return (sums_between_indices - np.divide(n_v[i1] + n_v[i2], 2, dtype=dtype)) ** 2
+    return ((sums_between_indices - np.divide(n_v_typed[i1] + n_v_typed[i2], dt.type(2), dtype=dt)) ** 2).astype(
+        dtype, copy=False
+    )
 
 
 def _needs_object_int_arithmetic(v1: npt.NDArray, v2: npt.NDArray, calc_dtype: np.dtype) -> bool:
@@ -240,8 +245,20 @@ def _ratio_metric(
     else:
         v1_c = v1.astype(calc_dtype)
         v2_c = v2.astype(calc_dtype)
-        diff = v1_c - v2_c
-        v1_plus_v2 = v1_c + v2_c
+        with np.errstate(over="ignore"):
+            diff = v1_c - v2_c
+            v1_plus_v2 = v1_c + v2_c
+        if (
+            np.issubdtype(calc_dtype, np.inexact)
+            and np.isfinite(v1_c).all()
+            and np.isfinite(v2_c).all()
+            and not (np.isfinite(diff).all() and np.isfinite(v1_plus_v2).all())
+        ):
+            scale = np.maximum(np.abs(v1_c), np.abs(v2_c))
+            v1_s = np.divide(v1_c, scale, out=np.zeros(scale.shape, dtype=calc_dtype), where=scale > 0)
+            v2_s = np.divide(v2_c, scale, out=np.zeros(scale.shape, dtype=calc_dtype), where=scale > 0)
+            diff = v1_s - v2_s
+            v1_plus_v2 = v1_s + v2_s
     return (
         np.divide(
             diff,
@@ -571,15 +588,15 @@ def _circular_scaled_diff(
     is_pure_int = _is_all_pure_integer(v1) and _is_all_pure_integer(v2)
     if is_pure_int:
         diff = _safe_diff(v1, v2)
-        if isinstance(u, (int, np.integer)) and int(u).bit_length() >= 1024:
+        if isinstance(u, (int, np.integer)):
             u_int = int(u)
+            if u_int >= (1 << 63) and np.asarray(diff).dtype != object:
+                diff = _to_object_int(diff)
             diff_mod = np.remainder(diff, u_int)
             diff_short = np.where(diff_mod < u_int - diff_mod, diff_mod, u_int - diff_mod)
-            return _scale_operand_by_u(diff_short, u_int, real_dtype)
-        if isinstance(u, (int, np.integer)):
-            diff_mod = np.remainder(diff, u)
-            diff_short = np.where(diff_mod < u - diff_mod, diff_mod, u - diff_mod)
-            return np.asarray(diff_short / u, dtype=real_dtype)
+            if u_int.bit_length() >= 1024:
+                return _scale_operand_by_u(diff_short, u_int, real_dtype)
+            return np.asarray(diff_short / u_int, dtype=real_dtype)
         u_f = float(u)
         diff_arr = np.asarray(diff)
         out = np.zeros(diff_arr.shape, dtype=real_dtype)
@@ -663,9 +680,14 @@ def circular_metric(
         if circumference is None:
             if not (_is_all_integer(v1) and _is_all_integer(v2)):
                 raise ValueError("An explicit circumference must be provided for non-integer circular data.")
-            v_min = min(np.min(v1), np.min(v2))
-            v_max = max(np.max(v1), np.max(v2))
-            u = _safe_diff(v_max, v_min) + 1
+            v_min = int(min(np.min(v1), np.min(v2)))
+            v_max = int(max(np.max(v1), np.max(v2)))
+            u = v_max - v_min + 1
+            if u >= (1 << 53):
+                if np.issubdtype(v1.dtype, np.floating):
+                    v1 = _to_object_int(v1)
+                if np.issubdtype(v2.dtype, np.floating):
+                    v2 = _to_object_int(v2)
         else:
             u = circumference
         u = _to_int_if_integral(u)
@@ -1074,7 +1096,11 @@ def _random_coincidences(
     e : ndarray, with shape (V, V)
         Random coincidence matrix.
     """
-    return np.divide(np.outer(n_v, n_v) - np.diagflat(n_v), n_v.sum() - 1, dtype=dtype)
+    dt = np.dtype(dtype)
+    calc_dtype = np.result_type(dt, np.float64)
+    n_v_calc = n_v.astype(calc_dtype, copy=False)
+    e_calc = np.divide(np.outer(n_v_calc, n_v_calc) - np.diagflat(n_v_calc), n_v_calc.sum() - 1, dtype=calc_dtype)
+    return e_calc.astype(dt, copy=False)
 
 
 def _distances(
@@ -2266,7 +2292,7 @@ def alpha(
     if e is not None:
         de = (e * d).sum() / e.sum()
     else:
-        with np.errstate(over="ignore"):
+        with np.errstate(over="ignore", invalid="ignore"):
             e_unscaled = np.outer(dist_n_v, dist_n_v) - np.diagflat(dist_n_v)
             cand_e_num = (e_unscaled * d).sum()
             de_denom = n_e * (n_e - 1)
@@ -2478,9 +2504,13 @@ def _compute_bca_interval(
         total_nv = np.sum(nv_matrix, axis=0)
         nv_j = total_nv - nv_matrix
         do_j = np.where(valid_j, num_j / safe_nj, np.nan)
-        quad_j = np.sum((nv_j @ d) * nv_j, axis=1)
-        diag_j = nv_j @ np.diag(d)
-        de_j = np.where(valid_j, (quad_j - diag_j) / (safe_nj * (safe_nj - 1)), 0.0)
+        calc_dt = np.result_type(dtype, np.float64)
+        nv_j_calc = nv_j.astype(calc_dt, copy=False)
+        d_calc = d.astype(calc_dt, copy=False)
+        safe_nj_calc = safe_nj.astype(calc_dt, copy=False)
+        quad_j = np.sum((nv_j_calc @ d_calc) * nv_j_calc, axis=1)
+        diag_j = nv_j_calc @ np.diag(d_calc)
+        de_j = np.where(valid_j, (quad_j - diag_j) / (safe_nj_calc * (safe_nj_calc - 1)), 0.0)
         valid_mask_j = valid_j & (de_j > 0.0)
         safe_de_min = float(np.finfo(dtype).tiny)
         alpha_jack = np.where(valid_mask_j, 1.0 - do_j / np.maximum(de_j, safe_de_min), np.nan)
@@ -2695,9 +2725,14 @@ def _eval_non_marginal_batch(
         alpha_batch = np.where(valid_n, dtype_dt.type(1.0) - do_star / de_fixed, np.nan)
         return alpha_batch, None, n_star, None
 
+    calc_dt = np.result_type(dtype_dt, np.float64)
     nv_star = w_batch_fl @ nv_matrix
-    e_denom_std = np.sum((nv_star @ d) * nv_star, axis=1) - nv_star @ diag_d
-    de_star = np.where(valid_n, e_denom_std / (safe_n * (safe_n - 1)), 0.0)
+    nv_calc = nv_star.astype(calc_dt, copy=False)
+    d_calc = d.astype(calc_dt, copy=False)
+    diag_d_calc = diag_d.astype(calc_dt, copy=False)
+    safe_n_calc = safe_n.astype(calc_dt, copy=False)
+    e_denom_std = np.sum((nv_calc @ d_calc) * nv_calc, axis=1) - nv_calc @ diag_d_calc
+    de_star = np.where(valid_n, e_denom_std / (safe_n_calc * (safe_n_calc - 1)), 0.0).astype(dtype_dt, copy=False)
     valid_mask = valid_n & (de_star > 0.0)
     alpha_batch = np.where(valid_mask, dtype_dt.type(1.0) - do_star / np.maximum(de_star, safe_de_min), np.nan)
     return alpha_batch, None, n_star, e_denom_std
@@ -2785,7 +2820,7 @@ def _eval_marginal_dep_resample(
 
     nv_b = w_i @ nv_matrix
     d_b = _distances(domain, distance_metric, nv_b, dtype=dtype_dt)
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
         e_unscaled = np.outer(nv_b, nv_b) - np.diagflat(nv_b)
         e_num = (e_unscaled * d_b).sum()
         if e_num == 0.0:
