@@ -1,7 +1,7 @@
 """
 Fast computation of Krippendorff's alpha inter-rater reliability measure, bootstrap confidence
 intervals (`bootstrap_ci`), tabular conversion (`table_to_value_counts`), and specialized distance
-metric factories (`circular_metric`, `bipolar_metric`, `polar_metric`).
+metric factories (`circular_metric`, `bipolar_metric`, `polar_metric`, `pairwise_metric`, `distance_matrix`).
 
 For more information, see: https://en.wikipedia.org/wiki/Krippendorff%27s_alpha
 
@@ -11,7 +11,7 @@ The module naming follows the one from the Wikipedia link.
 import math
 import numbers
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from typing import Any, Generic, Literal, NamedTuple, Protocol, TypeVar, overload
 
@@ -35,6 +35,8 @@ __all__ = [
     "bipolar_metric",
     "bootstrap_ci",
     "circular_metric",
+    "distance_matrix",
+    "pairwise_metric",
     "polar_metric",
     "table_to_value_counts",
 ]
@@ -1008,6 +1010,199 @@ _bipolar_metric = bipolar_metric()
 polar_metric = bipolar_metric
 
 
+def _to_scalar_list(arr: npt.NDArray) -> list[Any]:
+    """Extract elements of an ndarray as Python scalars (preserving objects/frozensets)."""
+    return list(arr.flat) if arr.dtype == object else arr.ravel().tolist()
+
+
+def _is_self_grid(v1: npt.NDArray, v2: npt.NDArray, i1: npt.NDArray[np.int_], i2: npt.NDArray[np.int_]) -> bool:
+    """Return True when (v1, v2) is a (V, 1) x (1, V) self-comparison grid of identical domain values."""
+    return (
+        v1.ndim == 2
+        and v2.ndim == 2
+        and v1.shape[1] == 1
+        and v2.shape[0] == 1
+        and v1.shape[0] == v2.shape[1]
+        and i1.shape == v1.shape
+        and i2.shape == v2.shape
+        and bool(np.array_equal(i1[:, 0], i2[0, :]))
+        and _to_scalar_list(v1[:, 0]) == _to_scalar_list(v2[0, :])
+    )
+
+
+def pairwise_metric(
+    fn: Callable[[Any, Any], Any],
+    *,
+    symmetric: bool = True,
+    vectorized: bool = False,
+) -> DistanceMetric:
+    """Wrap a 2-argument distance callable `fn(a, b)` into a `DistanceMetric`.
+
+    The returned metric does not depend on marginal counts (`marginal_dependent = False`) or on
+    `value_domain` ordering, so it works directly with unordered string/object domains and uses
+    the fast vectorized `bootstrap_ci()` path.
+
+    Parameters
+    ----------
+    fn : callable
+        Distance function taking two values `(a, b)` and returning a numeric distance (or, when
+        `vectorized=True`, taking two broadcastable NumPy arrays `(v1, v2)` and returning an
+        array of distances).
+    symmetric : bool, default True
+        When True (and `vectorized=False`), computes only the upper triangle and diagonal for
+        `(V, 1) x (1, V)` domain grids and mirrors the lower triangle, halving calls to `fn`.
+    vectorized : bool, default False
+        When True, calls `fn(v1, v2)` directly on the broadcasted NumPy arrays.
+
+    Returns
+    -------
+    metric : DistanceMetric
+        Distance metric callable compatible with `alpha()` and `bootstrap_ci()`.
+
+    Examples
+    --------
+    >>> import krippendorff
+    >>> data = [["cat", "dog", "cat"], ["cat", "cat", "cat"]]
+    >>> metric = krippendorff.pairwise_metric(lambda a, b: 0.0 if a == b else 1.0)
+    >>> print(round(krippendorff.alpha(data, level_of_measurement=metric), 3))
+    0.0
+    """
+    if not callable(fn):
+        raise TypeError("fn must be callable.")
+
+    def _metric(
+        v1: npt.NDArray[ValueScalarType],
+        v2: npt.NDArray[ValueScalarType],
+        i1: npt.NDArray[np.int_],
+        i2: npt.NDArray[np.int_],
+        n_v: npt.NDArray[MetricResultScalarType],
+        dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+    ) -> npt.NDArray[MetricResultScalarType]:
+        out_shape = np.broadcast_shapes(v1.shape, v2.shape)
+        if vectorized:
+            res = np.asarray(fn(v1, v2), dtype=dtype)
+            return np.broadcast_to(res, out_shape).astype(dtype, copy=False)
+        if symmetric and _is_self_grid(v1, v2, i1, i2):
+            vals = _to_scalar_list(v1[:, 0])
+            n = len(vals)
+            out = np.empty((n, n), dtype=dtype)
+            for r in range(n):
+                vr = vals[r]
+                out[r, r] = fn(vr, vr)
+                for c in range(r + 1, n):
+                    val = fn(vr, vals[c])
+                    out[r, c] = val
+                    out[c, r] = val
+            return out
+        v1_b, v2_b = np.broadcast_arrays(v1, v2)
+        items1 = _to_scalar_list(v1_b)
+        items2 = _to_scalar_list(v2_b)
+        return np.array([fn(a, b) for a, b in zip(items1, items2, strict=True)], dtype=dtype).reshape(out_shape)
+
+    setattr(_metric, "marginal_dependent", False)  # noqa: B010
+    setattr(_metric, "order_independent", True)  # noqa: B010
+    return _metric
+
+
+def _lookup_label_indices(arr: npt.NDArray, label_to_idx: dict[Any, int]) -> npt.NDArray[np.intp]:
+    """Map array values to distance_matrix indices using normalized scalar lookup."""
+    items = _to_scalar_list(arr)
+    try:
+        return np.array([label_to_idx[_normalize_scalar(v)] for v in items], dtype=np.intp).reshape(arr.shape)
+    except KeyError as exc:
+        raise ValueError(f"Value {exc.args[0]!r} is not present in distance_matrix labels.") from exc
+
+
+def _validate_distance_matrix(matrix: Any) -> npt.NDArray[np.float64]:
+    """Validate and copy a precomputed square symmetric zero-diagonal distance matrix."""
+    mat_raw = _to_numpy_array(matrix)
+    if mat_raw.ndim != 2 or mat_raw.shape[0] != mat_raw.shape[1] or mat_raw.shape[0] == 0:
+        raise ValueError(f"distance_matrix must be a non-empty square 2D array, got shape {mat_raw.shape}.")
+    has_bad_obj = mat_raw.dtype == object and any(
+        isinstance(v, (bool, np.bool_, complex, np.complexfloating)) for v in mat_raw.flat
+    )
+    if mat_raw.dtype == np.bool_ or np.iscomplexobj(mat_raw) or has_bad_obj:
+        raise ValueError("distance_matrix must contain finite real numbers.")
+    try:
+        mat = np.asarray(mat_raw, dtype=np.float64).copy()
+    except (TypeError, ValueError) as exc:
+        raise ValueError("distance_matrix must contain finite real numbers.") from exc
+    if not np.isfinite(mat).all() or (mat < 0.0).any():
+        raise ValueError("distance_matrix must be finite and non-negative.")
+    if not np.allclose(mat, mat.T):
+        raise ValueError("distance_matrix must be symmetric.")
+    if not np.allclose(np.diag(mat), 0.0):
+        raise ValueError(
+            "distance_matrix must have zeros on the diagonal "
+            "(if you have a similarity matrix, convert it to distances first)."
+        )
+    return mat
+
+
+def distance_matrix(
+    matrix: Any,
+    *,
+    labels: Any = None,
+) -> DistanceMetric:
+    """Create a `DistanceMetric` from a precomputed symmetric `(V, V)` distance matrix.
+
+    Parameters
+    ----------
+    matrix : array_like
+        Square 2D finite, non-negative, symmetric matrix with zeros on the diagonal (accepts
+        NumPy arrays, lists, Pandas/Polars DataFrames, PyTorch/JAX/CuPy tensors, or Array-API
+        arrays).
+    labels : array_like, optional
+        1D sequence of `V` unique category labels corresponding to the rows and columns of
+        `matrix`. When provided, distances are looked up by label value regardless of domain
+        ordering (and datasets containing a subset of `labels` work automatically without passing
+        `value_domain`). When omitted, rows/columns correspond positionally to `value_domain`.
+
+    Returns
+    -------
+    metric : DistanceMetric
+        Distance metric callable compatible with `alpha()` and `bootstrap_ci()`.
+
+    Examples
+    --------
+    >>> import krippendorff
+    >>> d = [[0.0, 0.25, 1.0], [0.25, 0.0, 0.5], [1.0, 0.5, 0.0]]
+    >>> metric = krippendorff.distance_matrix(d, labels=["low", "med", "high"])
+    >>> data = [["low", "med", "high"], ["low", "high", "high"]]
+    >>> print(round(krippendorff.alpha(data, level_of_measurement=metric), 4))
+    0.6875
+    """
+    mat = _validate_distance_matrix(matrix)
+
+    label_to_idx: dict[Any, int] | None = None
+    if labels is not None:
+        label_arr = _to_domain_array(labels, allow_duplicates=False)
+        if len(label_arr) != mat.shape[0]:
+            raise ValueError(f"labels length ({len(label_arr)}) must match distance_matrix size ({mat.shape[0]}).")
+        label_to_idx = {_normalize_scalar(v): i for i, v in enumerate(_to_scalar_list(label_arr))}
+
+    def _metric(
+        v1: npt.NDArray[ValueScalarType],
+        v2: npt.NDArray[ValueScalarType],
+        i1: npt.NDArray[np.int_],
+        i2: npt.NDArray[np.int_],
+        n_v: npt.NDArray[MetricResultScalarType],
+        dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+    ) -> npt.NDArray[MetricResultScalarType]:
+        if label_to_idx is not None:
+            idx1 = _lookup_label_indices(v1, label_to_idx)
+            idx2 = _lookup_label_indices(v2, label_to_idx)
+            return mat[idx1, idx2].astype(dtype, copy=False)
+        if len(n_v) != mat.shape[0]:
+            raise ValueError(f"distance_matrix shape {mat.shape} must match value_domain length {len(n_v)}.")
+        return mat[i1, i2].astype(dtype, copy=False)
+
+    setattr(_metric, "marginal_dependent", False)  # noqa: B010
+    if label_to_idx is not None:
+        setattr(_metric, "order_independent", True)  # noqa: B010
+    return _metric
+
+
 def _max_exact_int(dtype: np.dtype) -> int:
     """Return the largest integer up to which all non-negative integers are exact in dtype."""
     return min(1 << (int(np.finfo(dtype).nmant) + 1), 1 << 62)
@@ -1687,7 +1882,11 @@ def _validate_inferred_domain(domain_arr: npt.NDArray, level_of_measurement: Lev
         raise ValueError(
             f"Level of measurement {level_of_measurement!r} requires set-valued ratings (set or frozenset)."
         )
-    if len(domain_arr) == 0 or level_of_measurement == "nominal":
+    if (
+        len(domain_arr) == 0
+        or level_of_measurement == "nominal"
+        or getattr(level_of_measurement, "order_independent", False)
+    ):
         return
     all_numeric = all(_is_numeric_scalar(v) for v in domain_arr)
     all_str = all(isinstance(v, (str, bytes)) for v in domain_arr)
