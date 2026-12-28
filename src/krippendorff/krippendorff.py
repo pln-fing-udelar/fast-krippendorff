@@ -23,6 +23,7 @@ __all__ = [
     "DEFAULT_DTYPE",
     "AlphaResult",
     "BootstrapResult",
+    "CodersAxis",
     "DistanceMetric",
     "KrippendorffResult",
     "LevelOfMeasurement",
@@ -154,6 +155,7 @@ class DistanceMetric(Protocol):
 
 
 LevelOfMeasurement = Literal["nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar"] | DistanceMetric
+CodersAxis = Literal[0, 1, "rows", "columns", "row", "col", "cols"]
 
 
 def _nominal_metric(
@@ -890,6 +892,11 @@ def _coincidences(
     dtype : data-type
         Result and computation data-type.
 
+    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
+        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
+        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
+        and columns are coders.
+
     Returns
     -------
     o : ndarray, with shape (V, V)
@@ -939,6 +946,11 @@ def _random_coincidences(
     dtype : data-type
         Result and computation data-type.
 
+    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
+        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
+        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
+        and columns are coders.
+
     Returns
     -------
     e : ndarray, with shape (V, V)
@@ -969,6 +981,11 @@ def _distances(
 
     dtype : data-type
         Result and computation data-type.
+
+    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
+        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
+        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
+        and columns are coders.
 
     Returns
     -------
@@ -1056,7 +1073,15 @@ def _reliability_data_to_value_counts(
 
 def _is_dict_reliability_data(data: Any) -> bool:
     """Check if the data is structured as dictionary/mapping annotations."""
+    if hasattr(data, "columns") or hasattr(data, "to_numpy"):
+        return False
     if isinstance(data, Mapping):
+        if len(data) > 0 and all(
+            (isinstance(v, (list, tuple, np.ndarray)) or (hasattr(v, "__iter__") and not isinstance(v, (str, bytes))))
+            and not isinstance(v, Mapping)
+            for v in data.values()
+        ):
+            return False
         return True
     if (
         isinstance(data, Sequence)
@@ -1083,6 +1108,48 @@ def _is_missing(val: Any) -> bool:
     return False
 
 
+_FLOAT_SAFE_DF_DTYPES = frozenset({"Float32", "Float64", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32"})
+
+
+def _int_columns_within_float64_exact(data: Any, dtypes_list: list[Any]) -> bool:
+    """Check if all 64-bit integer columns in a DataFrame fit strictly within float64's exact integer range."""
+    cols = list(data.columns) if hasattr(data, "columns") else []
+    has_iloc = hasattr(data, "iloc")
+    for i, dt in enumerate(dtypes_list):
+        if isinstance(dt, np.dtype) and dt.kind in ("i", "u") and dt.itemsize >= 8:
+            col = data.iloc[:, i] if has_iloc else data[cols[i]]
+            if len(col) == 0:
+                continue
+            if int(np.min(col)) <= -(1 << 53) or int(np.max(col)) >= (1 << 53):
+                return False
+    return True
+
+
+def _is_homogeneous_native_numeric_df(data: Any) -> bool:
+    """Check if DataFrame columns can safely use fast `.to_numpy()` extraction without precision loss."""
+    try:
+        if not hasattr(data, "dtypes"):
+            return False
+        dtypes_list = list(data.dtypes)
+        if not dtypes_list:
+            return False
+        if all(isinstance(dt, np.dtype) for dt in dtypes_list):
+            if all(dt.kind in ("f", "c") for dt in dtypes_list):
+                return True
+            if all(dt.kind == "b" for dt in dtypes_list):
+                return True
+            if all(dt.kind in ("i", "u") for dt in dtypes_list):
+                return bool(np.issubdtype(np.result_type(*dtypes_list), np.integer))
+            if all(dt.kind in ("i", "u", "f") for dt in dtypes_list):
+                return _int_columns_within_float64_exact(data, dtypes_list)
+            return False
+        if all(type(dt).__name__ in _FLOAT_SAFE_DF_DTYPES or str(dt) in _FLOAT_SAFE_DF_DTYPES for dt in dtypes_list):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def _normalize_scalar(val: Any) -> Any:
     """Normalize numeric and boolean scalars to standard Python types to ensure exact comparison."""
     if _is_missing(val):
@@ -1096,6 +1163,57 @@ def _normalize_scalar(val: Any) -> Any:
             return int(val)
         return val
     return val
+
+
+def _to_numpy_array(data: Any, dtype: Any = None) -> npt.NDArray:  # noqa: C901
+    """Convert array-like, tensor, or dataframe to a numpy ndarray without forcing framework imports."""
+    if hasattr(data, "detach") and callable(data.detach):
+        data = data.detach()
+    if hasattr(data, "cpu") and callable(data.cpu):
+        data = data.cpu()
+    if hasattr(data, "columns") and not callable(data.columns):
+        if _is_homogeneous_native_numeric_df(data):
+            if hasattr(data, "to_numpy") and callable(data.to_numpy):
+                data = data.to_numpy()
+                return np.asarray(data, dtype=dtype) if dtype is not None else data
+            elif hasattr(data, "values") and not callable(data.values):
+                data = np.asarray(data.values)
+                return np.asarray(data, dtype=dtype) if dtype is not None else data
+        try:
+            if hasattr(data, "iloc"):
+                cols_data = [list(data.iloc[:, i]) for i in range(data.shape[1])]
+            elif hasattr(data, "__getitem__"):
+                cols_data = [list(data[c]) for c in list(data.columns)]
+            else:
+                cols_data = None
+            if cols_data is not None:
+                if len(cols_data) == 0:
+                    return np.empty((0, 0), dtype=dtype if dtype is not None else object)
+                extracted = np.asarray(cols_data, dtype=object).T
+                return np.asarray(extracted, dtype=dtype) if dtype is not None else extracted
+        except Exception:
+            pass
+    if hasattr(data, "to_numpy") and callable(data.to_numpy):
+        data = data.to_numpy()
+    elif hasattr(data, "numpy") and callable(data.numpy):
+        data = data.numpy()
+    elif hasattr(data, "__array__") or hasattr(data, "__array_interface__"):
+        data = np.asarray(data)
+    elif hasattr(data, "values") and not callable(data.values):
+        data = np.asarray(data.values)
+    elif (
+        isinstance(data, Mapping)
+        and len(data) > 0
+        and all(
+            (isinstance(v, (list, tuple, np.ndarray)) or (hasattr(v, "__iter__") and not isinstance(v, (str, bytes))))
+            and not isinstance(v, Mapping)
+            for v in data.values()
+        )
+    ):
+        data = np.asarray([list(v) for v in data.values()], dtype=object).T
+    else:
+        data = np.asarray(data)
+    return np.asarray(data, dtype=dtype) if dtype is not None else np.asarray(data)
 
 
 def _can_safely_cast_to_float(vals: Sequence[Any]) -> bool:
@@ -1320,7 +1438,7 @@ def _domain_from_reliability_data(reliability_data: npt.NDArray) -> npt.NDArray:
 
 def _validate_value_counts_array(raw_counts: Any, name: str) -> npt.NDArray[np.int_]:
     """Convert and validate a 2D array of finite, non-negative integer value counts."""
-    counts = np.asarray(raw_counts)
+    counts = _to_numpy_array(raw_counts)
     if counts.dtype == object:
         counts = _clean_object_array(counts)
     if counts.ndim != 2:
@@ -1338,15 +1456,20 @@ def _validate_value_counts_array(raw_counts: Any, name: str) -> npt.NDArray[np.i
 
 
 def _prepare_data_and_domain(  # noqa: C901
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None,
-    value_counts: npt.ArrayLike | None,
-    value_domain: npt.ArrayLike | Iterable[Any] | None,
-    level_of_measurement: LevelOfMeasurement,
-    all_reliability_data: npt.ArrayLike | None,
-    all_value_counts: npt.ArrayLike | None,
-    random_coincidences: npt.ArrayLike | None,
+    reliability_data: Any = None,
+    value_counts: Any = None,
+    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    level_of_measurement: LevelOfMeasurement = "interval",
+    all_reliability_data: Any = None,
+    all_value_counts: Any = None,
+    random_coincidences: Any = None,
+    coders_axis: CodersAxis = "rows",
 ) -> tuple[npt.NDArray[np.int_], npt.NDArray, npt.NDArray | None]:
     """Validate and prepare value_counts and value_domain from raw data inputs."""
+    if coders_axis not in (0, 1, "rows", "row", "columns", "col", "cols"):
+        raise ValueError(f"Invalid coders_axis {coders_axis!r}. Expected 0, 1, 'rows', or 'columns'.")
+    transpose_coders = coders_axis in (1, "columns", "col", "cols")
+
     subsample_params = [
         all_reliability_data is not None,
         all_value_counts is not None,
@@ -1361,9 +1484,11 @@ def _prepare_data_and_domain(  # noqa: C901
     if all_reliability_data is not None:
         if _is_dict_reliability_data(all_reliability_data):
             raise ValueError("Subsample with dict all_reliability_data is not supported.")
-        all_rel_arr = np.asarray(all_reliability_data)
+        all_rel_arr = _to_numpy_array(all_reliability_data)
         if all_rel_arr.ndim != 2:
             raise ValueError("The all_reliability_data must be a 2D array.")
+        if transpose_coders:
+            all_rel_arr = all_rel_arr.T
         if all_rel_arr.dtype == object:
             extra_domain_vals = list(_to_domain_array(value_domain)) if value_domain is not None else None
             all_rel_arr = _clean_object_array(all_rel_arr, extra_vals=extra_domain_vals)
@@ -1373,17 +1498,21 @@ def _prepare_data_and_domain(  # noqa: C901
 
     if reliability_data is not None:
         if _is_dict_reliability_data(reliability_data):
+            if transpose_coders:
+                raise ValueError("coders_axis='columns' is not supported for dict reliability_data.")
             if all_reliability_data is not None:
                 raise ValueError("Subsample with dict reliability_data is not supported.")
             res_counts, res_domain = _dict_reliability_data_to_value_counts(
-                reliability_data,  # ty:ignore[invalid-argument-type]
+                reliability_data,
                 value_domain,
                 level_of_measurement,
             )
         else:
-            rel_arr = np.asarray(reliability_data)
+            rel_arr = _to_numpy_array(reliability_data)
             if rel_arr.ndim != 2:
                 raise ValueError("reliability_data must be a 2D array with shape (coders, units).")
+            if transpose_coders:
+                rel_arr = rel_arr.T
             if all_reliability_data is not None:
                 assert all_rel_arr is not None
                 all_computed_domain = _domain_from_reliability_data(all_rel_arr)
@@ -1442,6 +1571,8 @@ def _prepare_data_and_domain(  # noqa: C901
 
             res_counts = _reliability_data_to_value_counts(rel_arr, res_domain)
     else:
+        if transpose_coders and all_reliability_data is None:
+            raise ValueError("coders_axis='columns' is not supported for value_counts without all_reliability_data.")
         res_counts = _validate_value_counts_array(value_counts, "value_counts")
 
         if value_domain is None:
@@ -1466,8 +1597,8 @@ def _compute_expected_coincidences(
     n_v: npt.NDArray,
     dtype: np.dtype,
     all_rel_arr: npt.NDArray | None,
-    all_value_counts: npt.ArrayLike | None,
-    random_coincidences: npt.ArrayLike | None,
+    all_value_counts: Any,
+    random_coincidences: Any,
 ) -> tuple[npt.NDArray | None, npt.NDArray, bool]:
     """Compute optional precomputed coincidence matrix e, marginal counts dist_n_v, and reference flag."""
     if all_rel_arr is not None or all_value_counts is not None:
@@ -1494,7 +1625,7 @@ def _compute_expected_coincidences(
         )
         return None, all_n_v, True
     elif random_coincidences is not None:
-        e = np.asarray(random_coincidences, dtype=dtype)
+        e = _to_numpy_array(random_coincidences, dtype=dtype)
         if e.shape != (len(value_domain), len(value_domain)):
             raise ValueError(
                 f"The random_coincidences shape {e.shape} must be equal to {(len(value_domain), len(value_domain))}."
@@ -1510,74 +1641,79 @@ def _compute_expected_coincidences(
 
 @overload
 def alpha(
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = ...,
-    value_counts: npt.ArrayLike | None = ...,
+    reliability_data: Any = ...,
+    value_counts: Any = ...,
     value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: type[float] | np.dtype[np.floating] = ...,
     *,
-    all_reliability_data: npt.ArrayLike | None = ...,
-    all_value_counts: npt.ArrayLike | None = ...,
-    random_coincidences: npt.ArrayLike | None = ...,
+    coders_axis: CodersAxis = ...,
+    all_reliability_data: Any = ...,
+    all_value_counts: Any = ...,
+    random_coincidences: Any = ...,
     return_components: Literal[False] = ...,
 ) -> float: ...
 
 
 @overload
 def alpha(
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = ...,
-    value_counts: npt.ArrayLike | None = ...,
+    reliability_data: Any = ...,
+    value_counts: Any = ...,
     value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: npt.DTypeLike = ...,
     *,
-    all_reliability_data: npt.ArrayLike | None = ...,
-    all_value_counts: npt.ArrayLike | None = ...,
-    random_coincidences: npt.ArrayLike | None = ...,
+    coders_axis: CodersAxis = ...,
+    all_reliability_data: Any = ...,
+    all_value_counts: Any = ...,
+    random_coincidences: Any = ...,
     return_components: Literal[False] = ...,
 ) -> float | complex | np.inexact: ...
 
 
 @overload
 def alpha(
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = ...,
-    value_counts: npt.ArrayLike | None = ...,
+    reliability_data: Any = ...,
+    value_counts: Any = ...,
     value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: npt.DTypeLike = ...,
     *,
-    all_reliability_data: npt.ArrayLike | None = ...,
-    all_value_counts: npt.ArrayLike | None = ...,
-    random_coincidences: npt.ArrayLike | None = ...,
+    coders_axis: CodersAxis = ...,
+    all_reliability_data: Any = ...,
+    all_value_counts: Any = ...,
+    random_coincidences: Any = ...,
     return_components: Literal[True],
 ) -> AlphaResult[Any]: ...
 
 
 @overload
 def alpha(
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = ...,
-    value_counts: npt.ArrayLike | None = ...,
+    reliability_data: Any = ...,
+    value_counts: Any = ...,
     value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: npt.DTypeLike = ...,
     *,
-    all_reliability_data: npt.ArrayLike | None = ...,
-    all_value_counts: npt.ArrayLike | None = ...,
-    random_coincidences: npt.ArrayLike | None = ...,
+    coders_axis: CodersAxis = ...,
+    all_reliability_data: Any = ...,
+    all_value_counts: Any = ...,
+    random_coincidences: Any = ...,
     return_components: bool,
 ) -> float | complex | np.inexact | AlphaResult[Any]: ...
 
 
 def alpha(
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = None,
-    value_counts: npt.ArrayLike | None = None,
+    reliability_data: Any = None,
+    value_counts: Any = None,
     value_domain: npt.ArrayLike | Iterable[Any] | None = None,
     level_of_measurement: LevelOfMeasurement = "interval",
     dtype: npt.DTypeLike = DEFAULT_DTYPE,
     *,
-    all_reliability_data: npt.ArrayLike | None = None,
-    all_value_counts: npt.ArrayLike | None = None,
-    random_coincidences: npt.ArrayLike | None = None,
+    coders_axis: CodersAxis = "rows",
+    all_reliability_data: Any = None,
+    all_value_counts: Any = None,
+    random_coincidences: Any = None,
     return_components: bool = False,
 ) -> Any:
     """Compute Krippendorff's alpha.
@@ -1586,11 +1722,14 @@ def alpha(
 
     Parameters
     ----------
-    reliability_data : array_like or sequence of dicts or dict of dicts, optional
+    reliability_data : array_like, DataFrame, tensor, or mapping, optional
         Reliability data containing the ratings assigned by coders to units.
         Can be:
-        - A 2D array_like of shape (M, N) where M is the number of coders and N is the unit count.
-          Missing rates are represented with `np.nan`.
+        - A 2D array_like, DataFrame (Pandas/Polars), or tensor (PyTorch/JAX) of shape `(M, N)`
+          (or `(N, M)` when `coders_axis="columns"`), where `M` is the number of coders and `N`
+          is the unit count. Missing rates are represented with `np.nan`, `None`, or `pd.NA`.
+        - A column-oriented mapping of equal-length sequences `{col: [v1, v2, ...]}`, treated
+          like a DataFrame (keys are columns; pass `coders_axis="columns"` when keys are coders).
         - A sequence of dicts where each dict represents a coder mapping units to values:
           `[{unit1: val, unit2: val}, {unit1: val, ...}]`.
         - A dict of dicts where outer keys represent coders and inner dicts map units to values:
@@ -1614,6 +1753,11 @@ def alpha(
 
     dtype : data-type
         Result and computation data-type.
+
+    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
+        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
+        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
+        and columns are coders.
 
     all_reliability_data : array_like, with shape (M, N_all), optional
         Reference reliability data matrix representing the full population or reference dataset,
@@ -1728,6 +1872,7 @@ def alpha(
         all_reliability_data=all_reliability_data,
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
+        coders_axis=coders_axis,
     )
 
     dtype = np.dtype(dtype)
@@ -2304,8 +2449,8 @@ def _eval_marginal_dep_resample(
 
 
 def bootstrap_ci(  # noqa: C901
-    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = None,
-    value_counts: npt.ArrayLike | None = None,
+    reliability_data: Any = None,
+    value_counts: Any = None,
     value_domain: npt.ArrayLike | Iterable[Any] | None = None,
     level_of_measurement: LevelOfMeasurement = "interval",
     dtype: npt.DTypeLike = DEFAULT_DTYPE,
@@ -2315,10 +2460,11 @@ def bootstrap_ci(  # noqa: C901
     alternative_threshold: float | None = None,
     method: Literal["percentile", "bca", "basic", "normal"] = "percentile",
     random_state: int | np.random.Generator | np.random.RandomState | None = None,
-    all_reliability_data: npt.ArrayLike | None = None,
-    all_value_counts: npt.ArrayLike | None = None,
-    random_coincidences: npt.ArrayLike | None = None,
+    all_reliability_data: Any = None,
+    all_value_counts: Any = None,
+    random_coincidences: Any = None,
     return_distribution: bool = False,
+    coders_axis: CodersAxis = "rows",
 ) -> BootstrapResult:
     """Compute bootstrap confidence intervals and statistical significance test for Krippendorff's alpha.
 
@@ -2372,6 +2518,9 @@ def bootstrap_ci(  # noqa: C901
         Precomputed expected coincidences matrix.
     return_distribution : bool, default False
         If True, the resulting `BootstrapResult.resamples` contains the array of all $B$ bootstrap estimates.
+    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default "rows"
+        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and `all_reliability_data`).
+        Use `"columns"` or `1` when rows are units and columns are coders.
 
     Returns
     -------
@@ -2428,6 +2577,7 @@ def bootstrap_ci(  # noqa: C901
         all_reliability_data=all_reliability_data,
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
+        coders_axis=coders_axis,
     )
 
     if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar") and (
@@ -2438,6 +2588,9 @@ def bootstrap_ci(  # noqa: C901
     if all_value_counts is not None:
         all_value_counts = _validate_value_counts_array(all_value_counts, "all_value_counts")
 
+    if random_coincidences is not None:
+        random_coincidences = _to_numpy_array(random_coincidences, dtype=dtype)
+
     obs_res = alpha(
         value_counts=counts,
         value_domain=domain,
@@ -2446,6 +2599,7 @@ def bootstrap_ci(  # noqa: C901
         all_reliability_data=all_rel_arr,
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
+        coders_axis="rows",
         return_components=True,
     )
     observed_alpha = obs_res.alpha
