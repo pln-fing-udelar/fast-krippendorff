@@ -1825,12 +1825,12 @@ def _validate_value_counts_array(raw_counts: Any, name: str) -> npt.NDArray[np.i
         not (is_int or is_float)
         or not np.isfinite(counts).all()
         or (counts < 0).any()
-        or (is_int and counts.size > 0 and int(counts.max()) > int_max)
+        or (is_int and counts.size > 0 and int(np.max(counts)) > int_max)
         or (is_float and not ((counts % 1 == 0).all() and (counts < float(int_max + 1)).all()))
     ):
         raise ValueError(f"The {name} must contain finite, non-negative integer counts.")
     counts_int = counts.astype(np.int_, copy=False)
-    if counts_int.size > 0 and counts_int.shape[1] > 1 and int(counts_int.max()) > int_max // counts_int.shape[1]:
+    if counts_int.size > 0 and counts_int.shape[1] > 1 and int(np.max(counts_int)) > int_max // counts_int.shape[1]:
         if any(sum(int(x) for x in row) > int_max for row in counts_int):
             raise ValueError(f"Row sums of {name} exceed the maximum supported integer size.")
     return counts_int
