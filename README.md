@@ -160,7 +160,7 @@ See `example.py` and function docstrings for additional examples and options.
 
 ## Caveats
 
-The implementation is fast because it doesn't use nested loops over the coders. However, `V` should be small, since it uses a `VxV` matrix.
+For `"nominal"`, `"ordinal"`, `"interval"`, and `"circular"` measurements (including `circular_metric(...)`), `alpha()` uses exact matrix-free `O(N * M)` algorithms and handles large continuous or high-cardinality domains without allocating a `V x V` matrix. For `"ratio"`, `"bipolar"`/`"polar"`, `"jaccard"`, `"masi"`, `random_coincidences`, custom distance metrics, and `bootstrap_ci()`, `V` should remain moderate because a `V x V` distance matrix is materialized.
 
 ## Citing
 

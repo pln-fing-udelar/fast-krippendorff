@@ -701,6 +701,7 @@ def circular_metric(
         return (np.sin(np.pi * diff_scaled) ** 2).astype(dtype)
 
     setattr(_metric, "marginal_dependent", False)  # noqa: B010
+    setattr(_metric, "_circular_circumference", circumference)  # noqa: B010
     return _metric
 
 
@@ -2273,6 +2274,424 @@ def _compute_expected_coincidences(
         return None, n_v, False
 
 
+_NO_CIRCULAR = object()
+
+
+def _matrix_free_metric_kind(level_of_measurement: LevelOfMeasurement) -> tuple[str, Any] | None:
+    """Return (kind, param) if level_of_measurement has an exact matrix-free O(N*M) formulation."""
+    if isinstance(level_of_measurement, str):
+        if level_of_measurement in ("nominal", "ordinal", "interval", "circular"):
+            return level_of_measurement, None
+        return None
+    circ = getattr(level_of_measurement, "_circular_circumference", _NO_CIRCULAR)
+    if circ is not _NO_CIRCULAR:
+        return "circular", circ
+    return None
+
+
+def _domain_has_duplicates(domain: npt.NDArray) -> bool:
+    """Return True if domain contains any duplicate labels (possible for value_counts-only inputs)."""
+    if domain.dtype != object:
+        return len(np.unique(domain)) != len(domain)
+    return len(set(domain)) != len(domain)
+
+
+def _sparse_pairable(
+    sr: _SparseRatings,
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], npt.NDArray[np.int_] | None, npt.NDArray[np.int_], int]:
+    """Filter sparse ratings to units with >= 2 ratings, remapped to dense 0..n_pairable-1."""
+    if sr.counts is None:
+        m_u = np.bincount(sr.unit_ids, minlength=sr.n_units).astype(np.int_, copy=False)
+    else:
+        m_u = np.zeros(sr.n_units, dtype=np.int_)
+        np.add.at(m_u, sr.unit_ids, sr.counts)
+    valid_units = m_u >= 2
+    n_pairable = int(np.count_nonzero(valid_units))
+    unit_remap = np.full(sr.n_units, -1, dtype=np.intp)
+    unit_remap[valid_units] = np.arange(n_pairable, dtype=np.intp)
+    mask = valid_units[sr.unit_ids]
+    u = unit_remap[sr.unit_ids[mask]]
+    v = sr.val_codes[mask]
+    c = sr.counts[mask] if sr.counts is not None else None
+    return u, v, c, m_u[valid_units], n_pairable
+
+
+def _sparse_marginals(
+    v: npt.NDArray[np.intp],
+    c: npt.NDArray[np.int_] | None,
+    n_values: int,
+    m_u: npt.NDArray[np.int_],
+) -> tuple[npt.NDArray[np.int_] | None, npt.NDArray[np.float64], int, float]:
+    """Compute per-value marginal counts and total pairable ratings safely without int64 overflow."""
+    if c is None:
+        n_v_int = np.bincount(v, minlength=n_values).astype(np.int_, copy=False)
+        n_total_int = len(v)
+        return n_v_int, n_v_int.astype(np.float64), n_total_int, float(n_total_int)
+    int_max = np.iinfo(np.int_).max
+    if len(m_u) > 0 and int(np.max(m_u)) > int_max // len(m_u):
+        n_total_int = sum(int(x) for x in m_u)
+    else:
+        n_total_int = int(np.sum(m_u))
+    if n_total_int <= int_max:
+        n_v_int = np.zeros(n_values, dtype=np.int_)
+        np.add.at(n_v_int, v, c)
+        return n_v_int, n_v_int.astype(np.float64), n_total_int, float(n_total_int)
+    n_v_f64 = np.asarray(np.bincount(v, weights=c.astype(np.float64), minlength=n_values), dtype=np.float64)
+    return None, n_v_f64, n_total_int, float(n_total_int)
+
+
+def _sparse_1d_variance(
+    u_o: npt.NDArray[np.intp],
+    v_o: npt.NDArray[np.intp],
+    c_o: npt.NDArray[np.int_] | None,
+    m_o: npt.NDArray[np.int_],
+    n_pair_o: int,
+    n_o_f64: float,
+    n_v_e_f64: npt.NDArray[np.float64],
+    n_e_f64: float,
+    val_dom: npt.NDArray[np.float64],
+) -> tuple[float, float]:
+    """Compute (do_var, de_var) for 1D scalar values val_dom using shifted-mean sum of squares."""
+    m_o_f = m_o.astype(np.float64)
+    y_obs = val_dom[v_o]
+    if c_o is None:
+        sum_u = np.bincount(u_o, weights=y_obs, minlength=n_pair_o)
+        mean_u = sum_u / m_o_f
+        diff_u = y_obs - mean_u[u_o]
+        ss_u = np.bincount(u_o, weights=diff_u * diff_u, minlength=n_pair_o)
+    else:
+        c_o_f = c_o.astype(np.float64)
+        sum_u = np.bincount(u_o, weights=c_o_f * y_obs, minlength=n_pair_o)
+        mean_u = sum_u / m_o_f
+        diff_u = y_obs - mean_u[u_o]
+        ss_u = np.bincount(u_o, weights=c_o_f * (diff_u * diff_u), minlength=n_pair_o)
+    do_var = float(np.sum((m_o_f / (m_o_f - 1.0)) * ss_u)) / n_o_f64
+
+    mean_e = float(np.sum(n_v_e_f64 * val_dom)) / n_e_f64
+    diff_e = val_dom - mean_e
+    de_var = float(np.sum(n_v_e_f64 * (diff_e * diff_e))) / (n_e_f64 - 1.0)
+    return do_var, de_var
+
+
+def _alpha_nominal_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    dtype: np.dtype,
+) -> AlphaResult[Any]:
+    """Compute nominal Krippendorff's alpha in O(N*M) memory without building a V x V matrix."""
+    n_values = len(obs.domain)
+    u_o, v_o, c_o, m_o, n_pair_o = _sparse_pairable(obs)
+    n_v_o_int, n_v_o_f64, n_o_int, n_o_f64 = _sparse_marginals(v_o, c_o, n_values, m_o)
+    if ref is None:
+        n_v_e_int, n_v_e_f64, n_e_int, n_e_f64 = n_v_o_int, n_v_o_f64, n_o_int, n_o_f64
+    else:
+        _, v_r, c_r, m_r, _ = _sparse_pairable(ref)
+        n_v_e_int, n_v_e_f64, n_e_int, n_e_f64 = _sparse_marginals(v_r, c_r, n_values, m_r)
+
+    if c_o is not None:
+        grp_u, grp_c = u_o, c_o
+    else:
+        keys = u_o.astype(np.int64) * np.int64(n_values) + v_o.astype(np.int64)
+        uniq_keys, grp_c = np.unique(keys, return_counts=True)
+        grp_u = (uniq_keys // np.int64(n_values)).astype(np.intp, copy=False)
+
+    max_exact = _max_exact_int(dtype)
+    if n_v_e_int is not None and int(np.max(m_o)) <= (1 << 30):
+        scale_l = _bounded_lcm(m_o - 1, max_exact)
+        if scale_l is not None and scale_l * n_o_int <= max_exact and n_e_int * n_e_int <= max_exact:
+            unit_dis_int = np.zeros(n_pair_o, dtype=np.int64)
+            np.add.at(unit_dis_int, grp_u, grp_c * (m_o[grp_u] - grp_c))
+            o_num_scaled = int(np.sum(unit_dis_int * (scale_l // (m_o - 1))))
+            e_num = int(np.sum(n_v_e_int * (n_e_int - n_v_e_int)))
+            if e_num == 0:
+                raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+            do = dtype.type(o_num_scaled) / (dtype.type(n_o_int) * dtype.type(scale_l))
+            de = dtype.type(e_num) / (dtype.type(n_e_int) * dtype.type(n_e_int - 1))
+            if ref is None and o_num_scaled * (n_e_int - 1) <= max_exact and e_num * scale_l <= max_exact:
+                alpha_val = dtype.type(1) - dtype.type(o_num_scaled * (n_e_int - 1)) / dtype.type(e_num * scale_l)
+            else:
+                alpha_val = dtype.type(1) - do / de
+            return AlphaResult(alpha=alpha_val, d_o=do, d_e=de)
+
+    grp_c_f = grp_c.astype(np.float64)
+    m_o_f = m_o.astype(np.float64)
+    unit_dis_f = np.bincount(grp_u, weights=grp_c_f * (m_o_f[grp_u] - grp_c_f), minlength=n_pair_o)
+    do_calc = float(np.sum(unit_dis_f / (m_o_f - 1.0))) / n_o_f64
+    de_calc = float(np.sum((n_v_e_f64 / n_e_f64) * ((n_e_f64 - n_v_e_f64) / (n_e_f64 - 1.0))))
+    if de_calc == 0.0:
+        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+    return AlphaResult(
+        alpha=dtype.type(1) - dtype.type(do_calc / de_calc),
+        d_o=dtype.type(do_calc),
+        d_e=dtype.type(de_calc),
+    )
+
+
+def _alpha_1d_squared_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    y_domain: npt.NDArray[np.float64],
+    dtype: np.dtype,
+    *,
+    d_mult: int = 1,
+    exact_int_z: npt.NDArray[np.int64] | None = None,
+) -> AlphaResult[Any]:
+    """Compute Krippendorff's alpha for any 1D squared metric (interval or ordinal mid-ranks) in O(N*M)."""
+    n_values = len(obs.domain)
+    u_o, v_o, c_o, m_o, n_pair_o = _sparse_pairable(obs)
+    n_v_o_int, n_v_o_f64, n_o_int, n_o_f64 = _sparse_marginals(v_o, c_o, n_values, m_o)
+    if ref is None:
+        n_v_e_int, n_v_e_f64, n_e_int, n_e_f64 = n_v_o_int, n_v_o_f64, n_o_int, n_o_f64
+    else:
+        _, v_r, c_r, m_r, _ = _sparse_pairable(ref)
+        n_v_e_int, n_v_e_f64, n_e_int, n_e_f64 = _sparse_marginals(v_r, c_r, n_values, m_r)
+
+    if exact_int_z is not None and n_v_e_int is not None:
+        z = exact_int_z - np.min(exact_int_z)
+        z_max = int(np.max(z))
+        max_exact = _max_exact_int(dtype)
+        d_scale = d_mult * d_mult
+        scale_l = _bounded_lcm(m_o - 1, max_exact)
+        max_m = int(np.max(m_o))
+        if (
+            scale_l is not None
+            and 2 * n_e_int * n_e_int * z_max * z_max <= max_exact
+            and 2 * max_m * max_m * z_max * z_max <= (1 << 62)
+            and scale_l * 2 * n_o_int * max_m * z_max * z_max <= max_exact
+            and scale_l * d_scale * n_o_int <= max_exact
+            and d_scale * n_e_int * (n_e_int - 1) <= max_exact
+        ):
+            z_obs = z[v_o]
+            s1_u = np.zeros(n_pair_o, dtype=np.int64)
+            s2_u = np.zeros(n_pair_o, dtype=np.int64)
+            if c_o is None:
+                np.add.at(s1_u, u_o, z_obs)
+                np.add.at(s2_u, u_o, z_obs * z_obs)
+            else:
+                np.add.at(s1_u, u_o, c_o * z_obs)
+                np.add.at(s2_u, u_o, c_o * z_obs * z_obs)
+            unit_pair_sum = 2 * (m_o * s2_u - s1_u * s1_u)
+            o_num_scaled = int(np.sum(unit_pair_sum * (scale_l // (m_o - 1))))
+            e_s1 = int(np.sum(n_v_e_int * z))
+            e_s2 = int(np.sum(n_v_e_int * z * z))
+            e_num = 2 * (n_e_int * e_s2 - e_s1 * e_s1)
+            if e_num == 0:
+                raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+            do = dtype.type(o_num_scaled) / (dtype.type(n_o_int) * dtype.type(scale_l * d_scale))
+            de = dtype.type(e_num) / (dtype.type(n_e_int * (n_e_int - 1)) * dtype.type(d_scale))
+            if ref is None and o_num_scaled * (n_e_int - 1) <= max_exact and e_num * scale_l <= max_exact:
+                alpha_val = dtype.type(1) - dtype.type(o_num_scaled * (n_e_int - 1)) / dtype.type(e_num * scale_l)
+            else:
+                alpha_val = dtype.type(1) - do / de
+            return AlphaResult(alpha=alpha_val, d_o=do, d_e=de)
+
+    y_shift = y_domain - y_domain[v_o[0]]
+    max_abs = float(np.max(np.abs(y_shift)))
+    scale = max_abs if max_abs > 1e140 else 1.0
+    ys = y_shift / scale
+
+    do_var, de_var = _sparse_1d_variance(u_o, v_o, c_o, m_o, n_pair_o, n_o_f64, n_v_e_f64, n_e_f64, ys)
+    do_scaled = 2.0 * do_var
+    de_scaled = 2.0 * de_var
+    if de_scaled == 0.0:
+        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+    alpha_val = dtype.type(1) - dtype.type(do_scaled / de_scaled)
+    if scale == 1.0:
+        return AlphaResult(alpha=alpha_val, d_o=dtype.type(do_scaled), d_e=dtype.type(de_scaled))
+    scale_sq = scale * scale
+    do_out = dtype.type(0.0) if do_scaled == 0.0 else dtype.type(do_scaled * scale_sq)
+    return AlphaResult(alpha=alpha_val, d_o=do_out, d_e=dtype.type(de_scaled * scale_sq))
+
+
+def _alpha_ordinal_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    dtype: np.dtype,
+) -> AlphaResult[Any]:
+    """Compute ordinal Krippendorff's alpha via exact 1D mid-rank reduction in O(N*M + V)."""
+    n_values = len(obs.domain)
+    ref_src = obs if ref is None else ref
+    _, v_r, c_r, m_r, _ = _sparse_pairable(ref_src)
+    n_v_e_int, n_v_e_f64, _, _ = _sparse_marginals(v_r, c_r, n_values, m_r)
+    y_domain = np.cumsum(n_v_e_f64) - 0.5 * n_v_e_f64
+    exact_two_r = (2 * np.cumsum(n_v_e_int) - n_v_e_int).astype(np.int64) if n_v_e_int is not None else None
+    return _alpha_1d_squared_sparse(obs, ref, y_domain, dtype, d_mult=2, exact_int_z=exact_two_r)
+
+
+def _alpha_interval_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    dtype: np.dtype,
+) -> AlphaResult[Any]:
+    """Compute interval Krippendorff's alpha in O(N*M) memory without building a V x V matrix."""
+    domain = obs.domain
+    max_exact = _max_exact_int(dtype)
+    exact_int_z: npt.NDArray[np.int64] | None = None
+    d_mult = 1
+    if np.issubdtype(domain.dtype, np.integer):
+        dom_min = np.min(domain)
+        shifted_int = (domain - dom_min).astype(np.int64)
+        y_domain = shifted_int.astype(np.float64)
+        exact_int_z = shifted_int
+    else:
+        y_domain = domain.astype(np.float64, copy=False)
+        dom_shift = y_domain - np.min(y_domain)
+        span = float(np.max(dom_shift))
+        if span <= max_exact:
+            if np.all(dom_shift == np.floor(dom_shift)):
+                exact_int_z = np.rint(dom_shift).astype(np.int64)
+            else:
+                doubled = dom_shift * 2.0
+                if np.all(doubled == np.floor(doubled)):
+                    d_mult = 2
+                    exact_int_z = np.rint(doubled).astype(np.int64)
+    return _alpha_1d_squared_sparse(obs, ref, y_domain, dtype, d_mult=d_mult, exact_int_z=exact_int_z)
+
+
+def _alpha_circular_sparse(
+    obs: _SparseRatings,
+    ref: _SparseRatings | None,
+    u_f: float,
+    dtype: np.dtype,
+    *,
+    u_int: int | None = None,
+) -> AlphaResult[Any]:
+    """Compute circular Krippendorff's alpha via exact 2D unit-circle variance in O(N*M)."""
+    n_values = len(obs.domain)
+    u_o, v_o, c_o, m_o, n_pair_o = _sparse_pairable(obs)
+    _, n_v_o_f64, _, n_o_f64 = _sparse_marginals(v_o, c_o, n_values, m_o)
+    if ref is None:
+        n_v_e_f64, n_e_f64 = n_v_o_f64, n_o_f64
+    else:
+        _, v_r, c_r, m_r, _ = _sparse_pairable(ref)
+        _, n_v_e_f64, _, n_e_f64 = _sparse_marginals(v_r, c_r, n_values, m_r)
+
+    if u_int is not None and np.issubdtype(obs.domain.dtype, np.integer):
+        rem = np.remainder(obs.domain, u_int).astype(np.float64)
+    else:
+        dom_f = obs.domain.astype(np.float64, copy=False)
+        rem = np.remainder(dom_f, u_f)
+    theta = (2.0 * np.pi / u_f) * np.remainder(rem - rem[0], u_f)
+    p_dom = np.cos(theta)
+    q_dom = np.sin(theta)
+
+    do_p, de_p = _sparse_1d_variance(u_o, v_o, c_o, m_o, n_pair_o, n_o_f64, n_v_e_f64, n_e_f64, p_dom)
+    do_q, de_q = _sparse_1d_variance(u_o, v_o, c_o, m_o, n_pair_o, n_o_f64, n_v_e_f64, n_e_f64, q_dom)
+    do_calc = 0.5 * (do_p + do_q)
+    de_calc = 0.5 * (de_p + de_q)
+    if de_calc == 0.0:
+        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+    return AlphaResult(
+        alpha=dtype.type(1) - dtype.type(do_calc / de_calc),
+        d_o=dtype.type(do_calc),
+        d_e=dtype.type(de_calc),
+    )
+
+
+def _prepare_reference_sparse(
+    domain: npt.NDArray,
+    all_rel_arr: npt.NDArray | None,
+    all_value_counts: Any,
+) -> _SparseRatings | None:
+    """Build sparse reference ratings for matrix-free subsample alpha computation."""
+    if all_rel_arr is not None:
+        if all_rel_arr.dtype.kind not in {"i", "u", "b", "f", "U", "S", "O"}:
+            _domain_from_reliability_data(all_rel_arr, allow_arbitrary_objects=True)
+        ref_u, ref_v = _map_array_to_codes(
+            all_rel_arr,
+            domain,
+            require_in_domain=True,
+            out_of_domain_msg="The reference reliability data contains out-of-domain values.",
+        )
+        ref_sparse = _SparseRatings(ref_u, ref_v, all_rel_arr.shape[1], domain)
+        source_name = "all_reliability_data"
+    elif all_value_counts is not None:
+        all_vc = _validate_value_counts_array(all_value_counts, "all_value_counts")
+        if all_vc.shape[1] != len(domain):
+            raise ValueError("The number of columns of all_value_counts should be equal to the value domain length.")
+        ref_sparse = _sparse_from_value_counts(all_vc, domain)
+        source_name = "all_value_counts"
+    else:
+        return None
+    if not _has_pairable_unit(ref_sparse):
+        raise ValueError(
+            f"There has to be at least one unit in {source_name} with values assigned by at least two coders."
+        )
+    return ref_sparse
+
+
+def _resolve_circular_fast_u(domain: npt.NDArray, param: Any) -> tuple[float, int | None] | None:
+    """Return (u_float, u_int_or_None) eligible for matrix-free circular alpha, else None."""
+    if param is None:
+        if not _is_all_integer(domain):
+            return None
+        u_int = int(np.max(domain)) - int(np.min(domain)) + 1
+        return (float(u_int), u_int) if u_int < (1 << 53) else None
+    if isinstance(param, Fraction) or float(param) >= float(1 << 53):
+        return None
+    u_int = int(param) if isinstance(param, (int, np.integer)) else None
+    if (
+        u_int is None
+        and np.issubdtype(domain.dtype, np.integer)
+        and (int(np.min(domain)) <= -(1 << 53) or int(np.max(domain)) >= (1 << 53))
+    ):
+        return None
+    return float(param), u_int
+
+
+def _is_native_finite_numeric_domain(domain: npt.NDArray) -> bool:
+    """Return True if domain is a native <=64-bit finite real numeric ndarray."""
+    return (
+        domain.dtype != object
+        and np.issubdtype(domain.dtype, np.number)
+        and not np.iscomplexobj(domain)
+        and domain.dtype.itemsize <= 8
+        and bool(np.isfinite(domain).all())
+    )
+
+
+def _try_alpha_matrix_free(
+    obs_sparse: _SparseRatings,
+    raw_vc: npt.NDArray[np.int_] | None,
+    level_of_measurement: LevelOfMeasurement,
+    dtype: np.dtype,
+    all_rel_arr: npt.NDArray | None,
+    all_value_counts: Any,
+    random_coincidences: Any,
+) -> AlphaResult[Any] | None:
+    """Compute alpha via exact O(N*M) matrix-free formulas when eligible, else return None."""
+    if random_coincidences is not None:
+        return None
+    metric_info = _matrix_free_metric_kind(level_of_measurement)
+    if metric_info is None or np.empty((), dtype=dtype).real.dtype.itemsize > 8:
+        return None
+
+    kind, param = metric_info
+    domain = obs_sparse.domain
+    if kind == "nominal":
+        if raw_vc is not None and _domain_has_duplicates(domain):
+            return None
+        ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
+        return _alpha_nominal_sparse(obs_sparse, ref_sparse, dtype)
+    if kind == "ordinal":
+        ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
+        return _alpha_ordinal_sparse(obs_sparse, ref_sparse, dtype)
+    if not _is_native_finite_numeric_domain(domain):
+        return None
+    if kind == "interval":
+        if np.issubdtype(domain.dtype, np.integer) and int(np.max(domain)) - int(np.min(domain)) >= (1 << 53):
+            return None
+        ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
+        return _alpha_interval_sparse(obs_sparse, ref_sparse, dtype)
+
+    resolved_u = _resolve_circular_fast_u(domain, param)
+    if resolved_u is None:
+        return None
+    u_f, u_int = resolved_u
+    ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
+    return _alpha_circular_sparse(obs_sparse, ref_sparse, u_f, dtype, u_int=u_int)
+
+
 @overload
 def alpha(
     reliability_data: Any = ...,
@@ -2529,7 +2948,7 @@ def alpha(
     >>> print(round(alpha(bip_data, level_of_measurement="bipolar"), 4))
     0.7826
     """
-    value_counts, value_domain, all_rel_arr = _prepare_data_and_domain(
+    obs_sparse, all_rel_arr, raw_vc = _prepare_sparse_data_and_domain(
         reliability_data=reliability_data,
         value_counts=value_counts,
         value_domain=value_domain,
@@ -2542,6 +2961,7 @@ def alpha(
         unit_col=unit_col,
         value_col=value_col,
     )
+    value_domain = obs_sparse.domain
 
     dtype = np.dtype(dtype)
     if not np.issubdtype(dtype, np.inexact):
@@ -2549,6 +2969,19 @@ def alpha(
 
     _validate_metric_domain(value_domain, level_of_measurement)
 
+    fast_res = _try_alpha_matrix_free(
+        obs_sparse=obs_sparse,
+        raw_vc=raw_vc,
+        level_of_measurement=level_of_measurement,
+        dtype=dtype,
+        all_rel_arr=all_rel_arr,
+        all_value_counts=all_value_counts,
+        random_coincidences=random_coincidences,
+    )
+    if fast_res is not None:
+        return fast_res if return_components else fast_res.alpha
+
+    value_counts = raw_vc if raw_vc is not None else _sparse_to_value_counts(obs_sparse)
     distance_metric = _distance_metric(level_of_measurement)
 
     o_scaled, scale_l = _scaled_coincidences(value_counts, dtype=dtype)
