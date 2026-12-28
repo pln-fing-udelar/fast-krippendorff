@@ -1174,6 +1174,136 @@ def _distance_metric(level_of_measurement: LevelOfMeasurement) -> DistanceMetric
     return level_of_measurement
 
 
+class _SparseRatings(NamedTuple):
+    """Sparse representation of non-missing ratings avoiding dense (N, V) and (V, V) allocations."""
+
+    unit_ids: npt.NDArray[np.intp]
+    val_codes: npt.NDArray[np.intp]
+    n_units: int
+    domain: npt.NDArray
+    counts: npt.NDArray[np.int_] | None = None
+
+
+def _needs_object_comparison(a: npt.NDArray, b: npt.NDArray) -> bool:
+    """Return True if comparing a and b via NumPy common dtype could lose integer precision."""
+    a_is_int = np.issubdtype(a.dtype, np.integer)
+    b_is_int = np.issubdtype(b.dtype, np.integer)
+    if not (a_is_int or b_is_int):
+        return False
+    common_dtype = np.result_type(a.dtype, b.dtype)
+    if not np.issubdtype(common_dtype, np.floating):
+        return False
+    return _needs_object_int_arithmetic(a, b, common_dtype)
+
+
+def _extract_non_missing(arr: npt.NDArray) -> tuple[npt.NDArray[np.intp], Any]:
+    """Extract (unit_ids, valid_values) for all non-missing entries of a 2D (coders, units) array."""
+    kind = arr.dtype.kind
+    if kind in {"i", "u", "b"}:
+        n_coders, n_units = arr.shape
+        unit_ids = np.tile(np.arange(n_units, dtype=np.intp), n_coders)
+        return unit_ids, arr.ravel()
+    if kind == "O":
+        n_coders, n_units = arr.shape
+        u_list: list[int] = []
+        v_list: list[Any] = []
+        for r in range(n_coders):
+            row = arr[r]
+            for c in range(n_units):
+                val = row[c]
+                if not _is_missing(val):
+                    u_list.append(c)
+                    v_list.append(_normalize_scalar(val))
+        return np.array(u_list, dtype=np.intp), v_list
+    if kind == "f":
+        valid = ~np.isnan(arr)
+    elif kind == "U":
+        valid = arr != "nan"
+    elif kind == "S":
+        valid = arr != b"nan"
+    elif kind == "c":
+        valid = ~(np.isnan(arr.real) | np.isnan(arr.imag))
+    else:
+        valid = ~np.isnat(arr)
+    _, unit_ids = np.nonzero(valid)
+    return unit_ids.astype(np.intp, copy=False), arr[valid]
+
+
+def _map_array_to_codes(
+    arr: npt.NDArray,
+    domain: npt.NDArray,
+    *,
+    require_in_domain: bool = True,
+    out_of_domain_msg: str = "The reliability data contains out-of-domain values.",
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
+    """Map non-missing entries of 2D array `arr` into domain indices without allocating an (N, M, V) tensor."""
+    unit_ids, valid_vals = _extract_non_missing(arr)
+    if len(unit_ids) == 0:
+        return unit_ids, np.empty(0, dtype=np.intp)
+
+    arr_kind = arr.dtype.kind
+    dom_kind = domain.dtype.kind
+    compatible_native = (
+        isinstance(valid_vals, np.ndarray)
+        and domain.dtype != object
+        and (arr_kind == dom_kind or (arr_kind in {"i", "u", "f", "b"} and dom_kind in {"i", "u", "f", "b"}))
+        and not _needs_object_comparison(arr, domain)
+    )
+    if compatible_native:
+        is_sorted = len(domain) <= 1 or bool((domain[:-1] <= domain[1:]).all())
+        order = None if is_sorted else np.argsort(domain)
+        sorted_dom = domain if order is None else domain[order]
+        pos = np.searchsorted(sorted_dom, valid_vals)
+        in_bounds = pos < len(sorted_dom)
+        matched = np.zeros(len(valid_vals), dtype=bool)
+        matched[in_bounds] = sorted_dom[pos[in_bounds]] == valid_vals[in_bounds]
+        if not matched.all():
+            if require_in_domain:
+                raise ValueError(out_of_domain_msg)
+            unit_ids = unit_ids[matched]
+            pos = pos[matched]
+        val_codes = pos.astype(np.intp, copy=False) if order is None else order[pos].astype(np.intp, copy=False)
+        return unit_ids, val_codes
+
+    dom_items = domain if domain.dtype == object else domain.tolist()
+    val_to_idx = {_normalize_scalar(v): i for i, v in enumerate(dom_items)}
+    obs_items = valid_vals if isinstance(valid_vals, list) else valid_vals.tolist()
+    if require_in_domain:
+        try:
+            codes_list = [val_to_idx[_normalize_scalar(v)] for v in obs_items]
+        except KeyError as exc:
+            raise ValueError(out_of_domain_msg) from exc
+        return unit_ids, np.array(codes_list, dtype=np.intp)
+    keep_u: list[int] = []
+    keep_v: list[int] = []
+    for u_i, v in zip(unit_ids.tolist(), obs_items, strict=True):
+        idx = val_to_idx.get(_normalize_scalar(v))
+        if idx is not None:
+            keep_u.append(u_i)
+            keep_v.append(idx)
+    return np.array(keep_u, dtype=np.intp), np.array(keep_v, dtype=np.intp)
+
+
+def _sparse_to_value_counts(sr: _SparseRatings) -> npt.NDArray[np.int_]:
+    """Materialize a dense (N, V) value_counts matrix from _SparseRatings."""
+    vc = np.zeros((sr.n_units, len(sr.domain)), dtype=np.int_)
+    if len(sr.unit_ids) > 0:
+        np.add.at(vc, (sr.unit_ids, sr.val_codes), 1 if sr.counts is None else sr.counts)
+    return vc
+
+
+def _sparse_from_value_counts(vc: npt.NDArray[np.int_], domain: npt.NDArray) -> _SparseRatings:
+    """Build a _SparseRatings view from a validated 2D (N, V) value_counts matrix."""
+    u_idx, v_idx = np.nonzero(vc)
+    return _SparseRatings(
+        unit_ids=u_idx.astype(np.intp, copy=False),
+        val_codes=v_idx.astype(np.intp, copy=False),
+        n_units=vc.shape[0],
+        domain=domain,
+        counts=vc[u_idx, v_idx],
+    )
+
+
 def _reliability_data_to_value_counts(
     reliability_data: npt.NDArray[ValueScalarType], value_domain: npt.NDArray[ValueScalarType]
 ) -> npt.NDArray[np.int_]:
@@ -1195,27 +1325,8 @@ def _reliability_data_to_value_counts(
         Number of coders that assigned a certain value to a determined unit, where N is the number of units
         and V is the value count.
     """
-    if reliability_data.dtype == object:
-        out_rel = np.empty(reliability_data.shape, dtype=object)
-        for idx, val in np.ndenumerate(reliability_data):
-            out_rel[idx] = _normalize_scalar(val)
-        reliability_data = out_rel
-    if value_domain.dtype == object:
-        out_dom = np.empty(value_domain.shape, dtype=object)
-        for idx, val in np.ndenumerate(value_domain):
-            out_dom[idx] = _normalize_scalar(val)
-        value_domain = out_dom
-
-    rd = reliability_data.T[..., np.newaxis]
-    vd = value_domain[np.newaxis, np.newaxis, :]
-    rd_is_int = np.issubdtype(reliability_data.dtype, np.integer)
-    vd_is_int = np.issubdtype(value_domain.dtype, np.integer)
-    if (rd_is_int or vd_is_int) and np.issubdtype(
-        common_dtype := np.result_type(reliability_data.dtype, value_domain.dtype), np.floating
-    ):
-        if _needs_object_int_arithmetic(reliability_data, value_domain, common_dtype):
-            return (rd.astype(object) == vd.astype(object)).sum(axis=1)
-    return (rd == vd).sum(axis=1)
+    u_ids, v_codes = _map_array_to_codes(reliability_data, value_domain, require_in_domain=False)
+    return _sparse_to_value_counts(_SparseRatings(u_ids, v_codes, reliability_data.shape[1], value_domain))
 
 
 def _is_column_mapping(data: Any) -> bool:
@@ -1631,12 +1742,12 @@ def _domain_from_raw_values(
     return domain_arr
 
 
-def _dict_reliability_data_to_value_counts(
+def _dict_reliability_data_to_sparse(
     data: Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]],
     value_domain: Any,
     level_of_measurement: LevelOfMeasurement,
-) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
-    """Convert dictionary-based reliability data directly into value counts."""
+) -> _SparseRatings:
+    """Convert dictionary-based reliability data into sparse ratings without allocating (N, V)."""
     coder_dicts = _extract_coder_dicts(data)
 
     units = list(dict.fromkeys(u for d in coder_dicts for u in d.keys()))
@@ -1646,16 +1757,23 @@ def _dict_reliability_data_to_value_counts(
     domain_arr = _domain_from_raw_values(distinct_values, value_domain, level_of_measurement)
 
     unit_to_idx = {u: i for i, u in enumerate(units)}
-    val_to_idx = {v: i for i, v in enumerate(domain_arr)}
+    dom_items = domain_arr if domain_arr.dtype == object else domain_arr.tolist()
+    val_to_idx = {_normalize_scalar(v): i for i, v in enumerate(dom_items)}
 
-    value_counts = np.zeros((len(units), len(domain_arr)), dtype=np.int_)
+    u_ids: list[int] = []
+    v_codes: list[int] = []
     for d in coder_dicts:
         for u, v in d.items():
             if not _is_missing(v):
-                norm_v = _normalize_scalar(v)
-                value_counts[unit_to_idx[u], val_to_idx[norm_v]] += 1
+                u_ids.append(unit_to_idx[u])
+                v_codes.append(val_to_idx[_normalize_scalar(v)])
 
-    return value_counts, domain_arr
+    return _SparseRatings(
+        unit_ids=np.array(u_ids, dtype=np.intp),
+        val_codes=np.array(v_codes, dtype=np.intp),
+        n_units=len(units),
+        domain=domain_arr,
+    )
 
 
 def _domain_from_reliability_data(
@@ -1724,15 +1842,15 @@ def _extract_table_columns(
     return c_list, u_list, v_list
 
 
-def _columns_to_value_counts(  # noqa: C901
+def _columns_to_sparse(  # noqa: C901
     c_list: list[Any],
     u_list: list[Any],
     v_list: list[Any],
     value_domain: Any = None,
     *,
     level_of_measurement: LevelOfMeasurement = "nominal",
-) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
-    """Convert extracted (coder, unit, value) column lists into (value_counts, value_domain)."""
+) -> _SparseRatings:
+    """Convert extracted (coder, unit, value) column lists into _SparseRatings."""
     if not (len(c_list) == len(u_list) == len(v_list)):
         raise ValueError("Columns coder_col, unit_col, and value_col must all have the same length.")
     if len(c_list) == 0:
@@ -1771,18 +1889,34 @@ def _columns_to_value_counts(  # noqa: C901
         distinct_v = list(dict.fromkeys(valid_v))
         domain_arr = _domain_from_raw_values(distinct_v, value_domain=None, level_of_measurement=level_of_measurement)
 
-    val_map = {val: i for i, val in enumerate(domain_arr)}
+    dom_items = domain_arr if domain_arr.dtype == object else domain_arr.tolist()
+    val_map = {_normalize_scalar(val): i for i, val in enumerate(dom_items)}
     if value_domain is not None:
         if any(v not in val_map for v in valid_v):
             raise ValueError("The reliability data contains out-of-domain values.")
         _validate_metric_domain(domain_arr, level_of_measurement)
 
-    unit_arr = np.array(valid_u_indices, dtype=np.int_)
-    val_arr = np.array([val_map[v] for v in valid_v], dtype=np.int_)
-    value_counts = np.zeros((len(unit_map), len(domain_arr)), dtype=np.int_)
-    np.add.at(value_counts, (unit_arr, val_arr), 1)
+    return _SparseRatings(
+        unit_ids=np.array(valid_u_indices, dtype=np.intp),
+        val_codes=np.array([val_map[v] for v in valid_v], dtype=np.intp),
+        n_units=len(unit_map),
+        domain=domain_arr,
+    )
 
-    return value_counts, domain_arr
+
+def _columns_to_value_counts(
+    c_list: list[Any],
+    u_list: list[Any],
+    v_list: list[Any],
+    value_domain: Any = None,
+    *,
+    level_of_measurement: LevelOfMeasurement = "nominal",
+) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
+    """Convert extracted (coder, unit, value) column lists into (value_counts, value_domain)."""
+    sr = _columns_to_sparse(
+        c_list, u_list, v_list, value_domain=value_domain, level_of_measurement=level_of_measurement
+    )
+    return _sparse_to_value_counts(sr), sr.domain
 
 
 def table_to_value_counts(
@@ -1851,7 +1985,19 @@ def _validate_value_counts_array(raw_counts: Any, name: str) -> npt.NDArray[np.i
     return counts_int
 
 
-def _prepare_data_and_domain(  # noqa: C901
+def _has_pairable_unit(sr: _SparseRatings) -> bool:
+    """Return True if at least one unit in sr has >= 2 ratings."""
+    if len(sr.unit_ids) == 0:
+        return False
+    if sr.counts is None:
+        m_u = np.bincount(sr.unit_ids, minlength=sr.n_units)
+    else:
+        m_u = np.zeros(sr.n_units, dtype=np.int_)
+        np.add.at(m_u, sr.unit_ids, sr.counts)
+    return bool((m_u >= 2).any())
+
+
+def _prepare_sparse_data_and_domain(  # noqa: C901
     reliability_data: Any = None,
     value_counts: Any = None,
     value_domain: Any = None,
@@ -1863,8 +2009,8 @@ def _prepare_data_and_domain(  # noqa: C901
     coder_col: Any = _DEFAULT_COL,
     unit_col: Any = _DEFAULT_COL,
     value_col: Any = _DEFAULT_COL,
-) -> tuple[npt.NDArray[np.int_], npt.NDArray, npt.NDArray | None]:
-    """Validate and prepare value_counts and value_domain from raw data inputs."""
+) -> tuple[_SparseRatings, npt.NDArray | None, npt.NDArray[np.int_] | None]:
+    """Validate and prepare sparse ratings and value_domain without materializing (N, V) for reliability_data."""
     if coders_axis not in (0, 1, "rows", "row", "columns", "col", "cols"):
         raise ValueError(f"Invalid coders_axis {coders_axis!r}. Expected 0, 1, 'rows', or 'columns'.")
     transpose_coders = coders_axis in (1, "columns", "col", "cols")
@@ -1932,29 +2078,30 @@ def _prepare_data_and_domain(  # noqa: C901
                     combined_vals, value_domain=None, level_of_measurement=level_of_measurement
                 )
 
-        res_counts, res_domain = _columns_to_value_counts(
+        obs_sparse = _columns_to_sparse(
             c_list,
             u_list,
             v_list,
             value_domain=effective_domain,
             level_of_measurement=level_of_measurement,
         )
-        if len(res_domain) <= 1:
+        if len(obs_sparse.domain) <= 1:
             raise ValueError("There has to be more than one value in the domain.")
-        if (res_counts.sum(axis=-1) <= 1).all():
+        if not _has_pairable_unit(obs_sparse):
             raise ValueError("There has to be at least one unit with values assigned by at least two coders.")
-        return res_counts, res_domain, all_rel_arr
+        return obs_sparse, all_rel_arr, None
 
     if (reliability_data is None) == (value_counts is None):
         raise ValueError("Either reliability_data or value_counts must be provided, but not both.")
 
+    raw_vc: npt.NDArray[np.int_] | None = None
     if reliability_data is not None:
         if _is_dict_reliability_data(reliability_data):
             if transpose_coders:
                 raise ValueError("coders_axis='columns' is not supported for dict reliability_data.")
             if all_reliability_data is not None:
                 raise ValueError("Subsample with dict reliability_data is not supported.")
-            res_counts, res_domain = _dict_reliability_data_to_value_counts(
+            obs_sparse = _dict_reliability_data_to_sparse(
                 reliability_data,
                 value_domain,
                 level_of_measurement,
@@ -1965,69 +2112,118 @@ def _prepare_data_and_domain(  # noqa: C901
                 raise ValueError("reliability_data must be a 2D array with shape (coders, units).")
             if transpose_coders:
                 rel_arr = rel_arr.T
-            if all_reliability_data is not None:
-                assert all_rel_arr is not None
-                all_computed_domain = _domain_from_reliability_data(
-                    all_rel_arr, allow_arbitrary_objects=value_domain is not None
+            if all_rel_arr is None and rel_arr.dtype.kind in {"i", "u", "b", "f", "U", "S"}:
+                if value_domain is None:
+                    u_ids, valid_vals = _extract_non_missing(rel_arr)
+                    res_domain, val_codes = np.unique(valid_vals, return_inverse=True)
+                    if rel_arr.dtype.kind in {"U", "S", "b"}:
+                        _validate_inferred_domain(res_domain, level_of_measurement)
+                    obs_sparse = _SparseRatings(
+                        u_ids, val_codes.astype(np.intp, copy=False), rel_arr.shape[1], res_domain
+                    )
+                else:
+                    res_domain = _to_domain_array(value_domain)
+                    u_ids, val_codes = _map_array_to_codes(rel_arr, res_domain, require_in_domain=True)
+                    obs_sparse = _SparseRatings(u_ids, val_codes, rel_arr.shape[1], res_domain)
+            else:
+                if all_reliability_data is not None:
+                    assert all_rel_arr is not None
+                    all_computed_domain = _domain_from_reliability_data(
+                        all_rel_arr, allow_arbitrary_objects=value_domain is not None
+                    )
+                else:
+                    all_computed_domain = None
+
+                if rel_arr.dtype == object:
+                    extra_vals: list[Any] = list(_to_domain_array(value_domain)) if value_domain is not None else []
+                    if all_computed_domain is not None:
+                        extra_vals = extra_vals + list(all_computed_domain)
+                    rel_arr = _clean_object_array(rel_arr, extra_vals=extra_vals if extra_vals else None)
+                computed_value_domain = _domain_from_reliability_data(
+                    rel_arr, allow_arbitrary_objects=value_domain is not None
                 )
-            else:
-                all_computed_domain = None
 
-            if rel_arr.dtype == object:
-                extra_vals: list[Any] = list(_to_domain_array(value_domain)) if value_domain is not None else []
                 if all_computed_domain is not None:
-                    extra_vals = extra_vals + list(all_computed_domain)
-                rel_arr = _clean_object_array(rel_arr, extra_vals=extra_vals if extra_vals else None)
-            computed_value_domain = _domain_from_reliability_data(
-                rel_arr, allow_arbitrary_objects=value_domain is not None
-            )
+                    combined_vals = list(dict.fromkeys(list(computed_value_domain) + list(all_computed_domain)))
+                    if not any(isinstance(v, frozenset) for v in combined_vals):
+                        try:
+                            combined_vals = sorted(combined_vals)
+                        except TypeError:
+                            pass
+                    combined_computed_domain = _to_domain_array(combined_vals)
+                else:
+                    combined_computed_domain = computed_value_domain
 
-            if all_computed_domain is not None:
-                combined_vals = list(dict.fromkeys(list(computed_value_domain) + list(all_computed_domain)))
-                if not any(isinstance(v, frozenset) for v in combined_vals):
-                    try:
-                        combined_vals = sorted(combined_vals)
-                    except TypeError:
-                        pass
-                combined_computed_domain = _to_domain_array(combined_vals)
-            else:
-                combined_computed_domain = computed_value_domain
+                if value_domain is None:
+                    kind = rel_arr.dtype.kind
+                    all_kind = all_rel_arr.dtype.kind if all_rel_arr is not None else None
+                    if kind in {"U", "S", "O", "b"} or all_kind in {"U", "S", "O", "b"}:
+                        _validate_inferred_domain(combined_computed_domain, level_of_measurement)
+                    res_domain = combined_computed_domain
+                else:
+                    res_domain = _to_domain_array(value_domain)
 
-            if value_domain is None:
-                kind = rel_arr.dtype.kind
-                all_kind = all_rel_arr.dtype.kind if all_rel_arr is not None else None
-                if kind in {"U", "S", "O", "b"} or all_kind in {"U", "S", "O", "b"}:
-                    _validate_inferred_domain(combined_computed_domain, level_of_measurement)
-                res_domain = combined_computed_domain
-            else:
-                res_domain = _to_domain_array(value_domain)
-                res_domain_set = set(res_domain)
-                if not set(computed_value_domain).issubset(res_domain_set):
-                    raise ValueError("The reliability data contains out-of-domain values.")
-                if all_computed_domain is not None and not set(all_computed_domain).issubset(res_domain_set):
-                    raise ValueError("The reference reliability data contains out-of-domain values.")
-
-            res_counts = _reliability_data_to_value_counts(rel_arr, res_domain)
+                u_ids, val_codes = _map_array_to_codes(rel_arr, res_domain, require_in_domain=True)
+                if value_domain is not None and all_computed_domain is not None:
+                    res_domain_set = set(res_domain if res_domain.dtype == object else res_domain.tolist())
+                    all_comp_items = (
+                        all_computed_domain if all_computed_domain.dtype == object else all_computed_domain.tolist()
+                    )
+                    if not set(all_comp_items).issubset(res_domain_set):
+                        raise ValueError("The reference reliability data contains out-of-domain values.")
+                obs_sparse = _SparseRatings(u_ids, val_codes, rel_arr.shape[1], res_domain)
     else:
         if transpose_coders and all_reliability_data is None:
             raise ValueError("coders_axis='columns' is not supported for value_counts without all_reliability_data.")
-        res_counts = _validate_value_counts_array(value_counts, "value_counts")
+        raw_vc = _validate_value_counts_array(value_counts, "value_counts")
 
         if value_domain is None:
-            res_domain = np.arange(res_counts.shape[1])
+            res_domain = np.arange(raw_vc.shape[1])
         else:
             res_domain = _to_domain_array(value_domain, allow_duplicates=all_rel_arr is None)
 
-        if res_counts.shape[1] != len(res_domain):
+        if raw_vc.shape[1] != len(res_domain):
             raise ValueError("The value domain should be equal to the number of columns of value_counts.")
+        obs_sparse = _sparse_from_value_counts(raw_vc, res_domain)
 
-    if len(res_domain) <= 1:
+    if len(obs_sparse.domain) <= 1:
         raise ValueError("There has to be more than one value in the domain.")
 
-    if (res_counts.sum(axis=-1) <= 1).all():
+    if not _has_pairable_unit(obs_sparse):
         raise ValueError("There has to be at least one unit with values assigned by at least two coders.")
 
-    return res_counts, res_domain, all_rel_arr
+    return obs_sparse, all_rel_arr, raw_vc
+
+
+def _prepare_data_and_domain(
+    reliability_data: Any = None,
+    value_counts: Any = None,
+    value_domain: Any = None,
+    level_of_measurement: LevelOfMeasurement = "interval",
+    all_reliability_data: Any = None,
+    all_value_counts: Any = None,
+    random_coincidences: Any = None,
+    coders_axis: CodersAxis = "rows",
+    coder_col: Any = _DEFAULT_COL,
+    unit_col: Any = _DEFAULT_COL,
+    value_col: Any = _DEFAULT_COL,
+) -> tuple[npt.NDArray[np.int_], npt.NDArray, npt.NDArray | None]:
+    """Validate and prepare dense value_counts and value_domain from raw data inputs."""
+    obs_sparse, all_rel_arr, raw_vc = _prepare_sparse_data_and_domain(
+        reliability_data=reliability_data,
+        value_counts=value_counts,
+        value_domain=value_domain,
+        level_of_measurement=level_of_measurement,
+        all_reliability_data=all_reliability_data,
+        all_value_counts=all_value_counts,
+        random_coincidences=random_coincidences,
+        coders_axis=coders_axis,
+        coder_col=coder_col,
+        unit_col=unit_col,
+        value_col=value_col,
+    )
+    res_counts = raw_vc if raw_vc is not None else _sparse_to_value_counts(obs_sparse)
+    return res_counts, obs_sparse.domain, all_rel_arr
 
 
 def _compute_expected_coincidences(
