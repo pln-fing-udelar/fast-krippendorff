@@ -405,3 +405,211 @@ def test_matrix_free_bootstrap_fallback_guards() -> None:
     # int64 domain with span >= 2**53 (interval)
     huge_int = np.array([[0, 1 << 54, 1 << 54], [0, 0, 1 << 54]], dtype=np.int64)
     assert np.isfinite(bootstrap_ci(huge_int, level_of_measurement="interval", n_resamples=30, random_state=42).alpha)
+
+
+# ---------------------------------------------------------------------------
+# 4. Matrix-free nominal and marginal-dependent ordinal bootstrap tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("level", "dense_metric", "is_md"),
+    [
+        ("nominal", krippendorff.krippendorff._nominal_metric, False),
+        ("ordinal", krippendorff.krippendorff._ordinal_metric, True),
+    ],
+)
+@pytest.mark.parametrize("method", ["percentile", "basic", "normal", "bca"])
+def test_matrix_free_bootstrap_nominal_and_ordinal_match_dense(
+    level: LevelOfMeasurement,
+    dense_metric: Any,
+    is_md: bool,
+    method: Literal["percentile", "basic", "normal", "bca"],
+) -> None:
+    rng = np.random.default_rng(321)
+    data = rng.integers(0, 5, size=(4, 18)).astype(np.float64)
+    data[rng.random(data.shape) < 0.15] = np.nan
+    data[1:, 0] = np.nan
+    data[:, 1] = np.nan
+
+    res_fast = bootstrap_ci(
+        data,
+        level_of_measurement=level,
+        method=method,
+        n_resamples=200,
+        alternative_threshold=0.5,
+        random_state=42,
+        return_distribution=True,
+    )
+    res_dense = bootstrap_ci(
+        data,
+        level_of_measurement=_make_dense_wrapper(dense_metric, marginal_dependent=is_md),
+        method=method,
+        n_resamples=200,
+        alternative_threshold=0.5,
+        random_state=42,
+        return_distribution=True,
+    )
+
+    assert np.isclose(res_fast.alpha, res_dense.alpha, rtol=1e-12, atol=1e-12)
+    assert np.isclose(res_fast.ci_low, res_dense.ci_low, rtol=1e-12, atol=1e-12)
+    assert np.isclose(res_fast.ci_high, res_dense.ci_high, rtol=1e-12, atol=1e-12)
+    assert np.isclose(res_fast.standard_error, res_dense.standard_error, rtol=1e-12, atol=1e-12)
+    assert res_fast.q_value == pytest.approx(res_dense.q_value, rel=1e-12, abs=1e-12)
+    assert res_fast.resamples is not None and res_dense.resamples is not None
+    np.testing.assert_allclose(res_fast.resamples, res_dense.resamples, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_matrix_free_bootstrap_nominal_and_ordinal_high_cardinality_memory() -> None:
+    """High-cardinality nominal (shared & singleton categories) and continuous ordinal stay < 25 MB peak RAM."""
+    rng = np.random.default_rng(77)
+
+    # 1. Nominal with > 1,000,000 N*n_shared product forces pure sparse shared-category path
+    # 1,100 units x 1,050 shared categories (each appears in >= 2 units)
+    cats = np.arange(1050)
+    row0 = np.concatenate([cats, cats[:50]])
+    row1 = np.concatenate([np.roll(cats, 1), cats[:50]])
+    data_shared_nom = np.vstack([row0, row1])
+
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    try:
+        res_nom = bootstrap_ci(data_shared_nom, level_of_measurement="nominal", n_resamples=30, random_state=42)
+        _, peak_nom = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert np.isfinite(res_nom.alpha)
+    assert peak_nom < 25 * 1024 * 1024
+
+    # 2. Continuous ordinal (2,000 units, V=4,000 unique floats, B=200): dense V x V would need > 190 MB & minutes
+    base = rng.uniform(0.0, 100.0, size=2000)
+    data_cont_ord = np.vstack([base, base + rng.normal(0.0, 5.0, size=2000)])
+
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    try:
+        res_ord = bootstrap_ci(data_cont_ord, level_of_measurement="ordinal", n_resamples=200, random_state=42)
+        _, peak_ord = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert res_ord.alpha > 0.85
+    assert res_ord.ci_low <= res_ord.alpha <= res_ord.ci_high
+    assert peak_ord < 25 * 1024 * 1024
+
+
+def test_matrix_free_bootstrap_nominal_and_ordinal_edge_cases_and_guards() -> None:
+    """Exercise nominal/ordinal exact-spec fallbacks, float64 ordinal BCa/degenerates, and dense parity."""
+    # 1. Nominal exact-spec guards: large LCM, unequal big ratio_num, huge fixed-ref, huge constant-resample
+    counts_many_m = np.array([[m, m] for m in range(1, 35)], dtype=np.int64)
+    assert np.isfinite(
+        bootstrap_ci(
+            value_counts=counts_many_m, level_of_measurement="nominal", n_resamples=20, random_state=1
+        ).standard_error
+    )
+
+    counts_unequal_big = np.array(
+        [[100, 100], [100, 101], [100, 102], [100, 104], [100, 106], [100, 108], [100, 110]], dtype=np.int64
+    )
+    assert np.isfinite(
+        bootstrap_ci(
+            value_counts=counts_unequal_big, level_of_measurement="nominal", n_resamples=20, random_state=1
+        ).standard_error
+    )
+
+    counts_huge_ref = np.array(
+        [[100_000_000, 100_000_000], [150_000_000, 50_000_000], [50_000_000, 150_000_000]], dtype=np.int64
+    )
+    res_huge_ref = bootstrap_ci(
+        value_counts=counts_huge_ref,
+        all_value_counts=counts_huge_ref,
+        level_of_measurement="nominal",
+        method="bca",
+        n_resamples=30,
+        random_state=1,
+    )
+    assert np.isfinite(res_huge_ref.ci_low) and np.isfinite(res_huge_ref.ci_high)
+
+    counts_huge_const = np.array([[1 << 53, 0], [1 << 53, 0], [0, 1 << 53]], dtype=np.int64)
+    with pytest.warns(UserWarning, match="resamples had zero expected disagreement"):
+        res_hc = bootstrap_ci(
+            value_counts=counts_huge_const,
+            level_of_measurement="nominal",
+            method="bca",
+            n_resamples=50,
+            random_state=42,
+        )
+    assert np.isfinite(res_hc.standard_error)
+
+    # 2. Exact ordinal with float16 where ratio_num/ratio_den > max_exact(float16)=2048
+    rng = np.random.default_rng(5)
+    data_ord_f16 = rng.integers(0, 5, size=(3, 12)).astype(np.float64)
+    res_f16 = bootstrap_ci(
+        data_ord_f16, level_of_measurement="ordinal", dtype=np.float16, n_resamples=30, random_state=42
+    )
+    assert np.isfinite(res_f16.alpha) and np.isfinite(res_f16.ci_low)
+
+    # 3. Float64 ordinal path (use_exact == False via huge counts): nb <= 1, de <= 0, and BCa
+    vc_ord_float_bca = np.array(
+        [[10_000_000, 5_000_000, 0], [0, 10_000_000, 5_000_000], [5_000_000, 5_000_000, 5_000_000], [0, 0, 15_000_000]],
+        dtype=np.int64,
+    )
+    res_of = bootstrap_ci(
+        value_counts=vc_ord_float_bca,
+        level_of_measurement="ordinal",
+        method="bca",
+        n_resamples=60,
+        random_state=7,
+    )
+    dense_of = bootstrap_ci(
+        value_counts=vc_ord_float_bca,
+        level_of_measurement=_make_dense_wrapper(krippendorff.krippendorff._ordinal_metric, marginal_dependent=True),
+        method="bca",
+        n_resamples=60,
+        random_state=7,
+    )
+    assert np.isclose(res_of.ci_low, dense_of.ci_low, rtol=1e-12, atol=1e-12)
+    assert np.isclose(res_of.ci_high, dense_of.ci_high, rtol=1e-12, atol=1e-12)
+
+    # Float64 ordinal path with unpairable unit (nb <= 1) and constant resample (de <= 0)
+    vc_ord_degen = np.array([[10_000_000, 0], [0, 10_000_000], [1, 0]], dtype=np.int64)
+    with pytest.warns(UserWarning, match="resamples had zero expected disagreement"):
+        res_od = bootstrap_ci(
+            value_counts=vc_ord_degen,
+            level_of_measurement="ordinal",
+            method="bca",
+            n_resamples=100,
+            random_state=42,
+        )
+    assert np.isfinite(res_od.standard_error)
+
+    # 4. Dense bootstrap path coverage parity for custom marginal-dependent metrics & duplicate-domain float32 ref
+    custom_ord = _make_dense_wrapper(krippendorff.krippendorff._ordinal_metric, marginal_dependent=True)
+    with pytest.warns(UserWarning):
+        bootstrap_ci(
+            [[1, 1, np.nan], [2, np.nan, 2]],
+            level_of_measurement=custom_ord,
+            method="bca",
+            n_resamples=50,
+            random_state=42,
+        )
+    with pytest.warns(UserWarning, match="BCa jackknife acceleration could not be computed"):
+        bootstrap_ci(
+            [[1, 1, 1, 1], [2, 1, 1, 1]],
+            level_of_measurement=custom_ord,
+            method="bca",
+            n_resamples=50,
+            random_state=42,
+        )
+
+    vc_dup_ref = np.array([[1, 3, 0], [0, 3, 1], [2, 2, 0], [2, 2, 0], [3, 0, 1], [2, 2, 0]], dtype=np.int_)
+    res_dup_f32 = bootstrap_ci(
+        value_counts=vc_dup_ref,
+        value_domain=["A", "A", "B"],
+        all_value_counts=vc_dup_ref,
+        level_of_measurement="nominal",
+        method="bca",
+        dtype=np.float32,
+        n_resamples=50,
+        random_state=11,
+    )
+    assert np.isfinite(res_dup_f32.ci_low) and np.isfinite(res_dup_f32.ci_high)
