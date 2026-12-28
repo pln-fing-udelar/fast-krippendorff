@@ -229,11 +229,16 @@ def test_error_unsupported_dtype_kind() -> None:
 def test_package_exports() -> None:
     for name in [
         "DEFAULT_DTYPE",
+        "AlphaResult",
+        "BootstrapResult",
+        "CodersAxis",
         "DistanceMetric",
+        "KrippendorffResult",
         "LevelOfMeasurement",
         "MetricResultScalarType",
         "ValueScalarType",
         "alpha",
+        "bootstrap_ci",
     ]:
         assert hasattr(krippendorff, name)
 

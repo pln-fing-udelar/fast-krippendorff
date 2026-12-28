@@ -26,13 +26,13 @@ import krippendorff
 krippendorff.alpha(reliability_data=...)
 ```
 
-### Using with Pandas DataFrames
+### Using with Pandas, Polars, PyTorch, and JAX
 
-Pandas is commonly used to load annotations from CSV or database exports. Because `krippendorff.alpha` expects the reliability data matrix to have shape `(M, N)` (where `M` is the number of coders/raters and `N` is the number of units/items), handle your DataFrame as follows:
+`krippendorff.alpha` and `krippendorff.bootstrap_ci` natively accept Pandas/Polars DataFrames, PyTorch tensors (CPU or CUDA, including tensors with `requires_grad=True`), and JAX/Array-API arrays without any extra runtime dependencies.
 
 #### 1. Wide format (Units as rows, Coders as columns)
 
-When each row represents an annotated item, and each column is an annotator (with missing annotations represented by `NaN` or `None`):
+When each row represents an annotated item and each column is an annotator (with missing annotations as `NaN`, `None`, or `pd.NA`), pass `coders_axis="columns"` (or `coders_axis=1`):
 
 ```python
 import pandas as pd
@@ -45,10 +45,11 @@ df = pd.DataFrame({
     "coder_3": [4, 1, None, 4],
 })
 
-# Transpose so rows are coders and columns are units:
-alpha = krippendorff.alpha(reliability_data=df.to_numpy().T, level_of_measurement="interval")
+alpha = krippendorff.alpha(df, coders_axis="columns", level_of_measurement="interval")
 print("Krippendorff's alpha:", alpha)
 ```
+
+> **Note:** Column-oriented dicts of sequences (`{"coder_1": [3, 1, 2, None], "coder_2": [3, 2, 2, 4]}`) follow the same DataFrame convention (keys are columns, so pass `coders_axis="columns"` when keys are coders), whereas nested dict-of-dicts (`{"coder_1": {"u1": 3, ...}, "coder_2": {...}}`) always map coders to unit dicts.
 
 #### 2. Long format (Annotations table: `unit_id`, `coder_id`, `score`)
 
