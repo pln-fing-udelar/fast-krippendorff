@@ -61,6 +61,37 @@ class MockArrayInterface:
         return self._arr.__array_interface__
 
 
+class MockDLPackArray:
+    """Mock Array API object exposing only __dlpack__ / __dlpack_device__ (like array-api-strict)."""
+
+    def __init__(self, data: Any) -> None:
+        self._arr = np.asarray(data)
+        self._arr.setflags(write=False)
+
+    def __dlpack__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._arr.__dlpack__(*args, **kwargs)
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return self._arr.__dlpack_device__()
+
+
+class MockCuPyArray:
+    """Mock CuPy GPU array that disallows __array__ and exposes __cuda_array_interface__ + .get()."""
+
+    def __init__(self, data: Any) -> None:
+        self._arr = np.asarray(data)
+
+    @property
+    def __cuda_array_interface__(self) -> dict[str, Any]:
+        return {"shape": self._arr.shape, "typestr": self._arr.dtype.str, "data": (0, False), "version": 3}
+
+    def __array__(self, dtype: Any = None) -> np.ndarray:
+        raise TypeError("Implicit conversion to a NumPy array is not allowed. Please use `.get()`.")
+
+    def get(self) -> np.ndarray:
+        return self._arr
+
+
 class MockPolarsArray:
     """Mock object implementing .to_numpy()."""
 
@@ -210,7 +241,31 @@ def test_jax_and_array_interface_interop() -> None:
 
     assert np.isclose(alpha(MockJAXArray(data), level_of_measurement="interval"), expected)
     assert np.isclose(alpha(MockArrayInterface(data), level_of_measurement="interval"), expected)
+    assert np.isclose(alpha(MockDLPackArray(data), level_of_measurement="interval"), expected)
+    assert np.isclose(alpha(MockCuPyArray(data), level_of_measurement="interval"), expected)
     assert np.isclose(alpha(MockPolarsArray(data), level_of_measurement="interval"), expected)
+
+    # DLPack (read-only Array API) and CuPy in bootstrap_ci, coders_axis, value_counts, and reference inputs
+    ci_expected = bootstrap_ci(data, level_of_measurement="interval", n_resamples=50, random_state=42)
+    ci_dlpack = bootstrap_ci(
+        MockDLPackArray(np.asarray(data).T),
+        coders_axis="columns",
+        level_of_measurement="interval",
+        n_resamples=50,
+        random_state=42,
+    )
+    assert np.isclose(ci_dlpack.alpha, ci_expected.alpha)
+    assert np.isclose(ci_dlpack.standard_error, ci_expected.standard_error)
+
+    ci_cupy = bootstrap_ci(MockCuPyArray(data), level_of_measurement="interval", n_resamples=50, random_state=42)
+    assert np.isclose(ci_cupy.alpha, ci_expected.alpha)
+
+    assert np.isclose(alpha(value_counts=MockDLPackArray([[2, 0], [0, 2]]), level_of_measurement="nominal"), 1.0)
+    assert np.isclose(alpha(value_counts=MockCuPyArray([[2, 0], [0, 2]]), level_of_measurement="nominal"), 1.0)
+    assert np.isclose(
+        alpha(MockDLPackArray(data), all_reliability_data=MockDLPackArray(data), level_of_measurement="interval"),
+        expected,
+    )
 
     df_values = MockDataFrameWithValues({"u1": [1.0, 1.0], "u2": [2.0, 2.0], "u3": [3.0, 4.0]})
     assert np.isclose(alpha(df_values, level_of_measurement="interval"), expected)
