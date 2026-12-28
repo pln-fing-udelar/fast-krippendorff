@@ -1,4 +1,4 @@
-"""Optional smoke tests against real Pandas, Polars, PyTorch, and JAX libraries.
+"""Optional smoke tests against real Pandas, Polars, PyTorch, JAX, and array-api-strict libraries.
 
 Each test skips automatically when the corresponding optional library is not installed,
 keeping core installs and the main Python 3.11-3.15t matrix dependency-free.
@@ -254,4 +254,37 @@ def test_real_jax_arrays() -> None:
         alpha(arr[:, :3], all_reliability_data=arr, level_of_measurement="interval"),
         alpha(np.asarray(raw)[:, :3], all_reliability_data=raw, level_of_measurement="interval"),
         atol=1e-6,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Array API Standard (array-api-strict via __dlpack__)
+# ---------------------------------------------------------------------------
+
+
+def test_real_array_api_strict() -> None:
+    xp = pytest.importorskip("array_api_strict")
+
+    raw = [[1.0, 2.0, np.nan, 4.0], [1.0, 2.0, 3.0, 4.0], [np.nan, 2.0, 3.0, 5.0]]
+    expected = alpha(raw, level_of_measurement="interval")
+
+    arr = xp.asarray(raw, dtype=xp.float64)
+    assert callable(getattr(arr, "__dlpack__", None))
+    assert np.isclose(alpha(arr, level_of_measurement="interval"), expected)
+    assert np.isclose(alpha(arr.mT, coders_axis="columns", level_of_measurement="interval"), expected)
+
+    ci = bootstrap_ci(arr, level_of_measurement="interval", n_resamples=100, random_state=42)
+    assert np.isclose(ci.alpha, expected)
+
+    # Large int64 labels preserved through DLPack
+    b = 2**53
+    arr_i64 = xp.asarray([[0, b, b + 1], [0, b + 1, b]], dtype=xp.int64)
+    assert np.isclose(alpha(arr_i64, level_of_measurement="nominal"), 1.0 / 6.0)
+
+    # Array API arrays as value_counts and all_reliability_data
+    vc_arr = xp.asarray([[2, 0], [0, 2]], dtype=xp.int64)
+    assert np.isclose(alpha(value_counts=vc_arr, level_of_measurement="nominal"), 1.0)
+    assert np.isclose(
+        alpha(arr[:, :3], all_reliability_data=arr, level_of_measurement="interval"),
+        alpha(np.asarray(raw)[:, :3], all_reliability_data=raw, level_of_measurement="interval"),
     )

@@ -1320,14 +1320,13 @@ def _to_numpy_array(data: Any, dtype: Any = None) -> npt.NDArray:  # noqa: C901
         data = data.numpy()
     elif (
         not isinstance(data, Mapping)
-        and hasattr(data, "__cuda_array_interface__")
-        and hasattr(data, "get")
-        and callable(data.get)
+        and getattr(data, "__cuda_array_interface__", None) is not None
+        and callable(getattr(data, "get", None))
     ):
         data = data.get()
-    elif hasattr(data, "__array__") or hasattr(data, "__array_interface__"):
+    elif callable(getattr(data, "__array__", None)) or getattr(data, "__array_interface__", None) is not None:
         data = np.asarray(data)
-    elif hasattr(data, "__dlpack__") and callable(data.__dlpack__):
+    elif callable(getattr(data, "__dlpack__", None)):
         data = np.from_dlpack(data)
     elif hasattr(data, "values") and not callable(data.values):
         data = np.asarray(data.values)

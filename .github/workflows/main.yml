@@ -70,10 +70,10 @@ jobs:
       - name: Install optional interop frameworks (CPU-only)
         run: |
           uv pip install --index https://download.pytorch.org/whl/cpu torch
-          uv pip install pandas polars jax
+          uv pip install pandas polars jax array-api-strict
       - name: Verify framework imports and run interop smoke tests
         run: |
-          uv run --no-sync python -c "import pandas, polars, torch, jax; print(f'pandas={pandas.__version__} polars={polars.__version__} torch={torch.__version__} jax={jax.__version__}')"
+          uv run --no-sync python -c "import array_api_strict, jax, pandas, polars, torch; print(f'pandas={pandas.__version__} polars={polars.__version__} torch={torch.__version__} jax={jax.__version__} array_api_strict={array_api_strict.__version__}')"
           uv run --no-sync pytest tests/test_real_frameworks_interop.py -v
 
   upload-coverage:

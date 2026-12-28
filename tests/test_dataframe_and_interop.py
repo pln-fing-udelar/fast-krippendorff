@@ -62,7 +62,9 @@ class MockArrayInterface:
 
 
 class MockDLPackArray:
-    """Mock Array API object exposing only __dlpack__ / __dlpack_device__ (like array-api-strict)."""
+    """Mock Array API object disabling __array__ (= None) and exposing __dlpack__ / __dlpack_device__."""
+
+    __array__ = None
 
     def __init__(self, data: Any) -> None:
         self._arr = np.asarray(data)
