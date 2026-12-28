@@ -503,8 +503,6 @@ def _safe_diff(a: Any, b: Any) -> Any:
     """Compute difference safely, avoiding integer underflow/overflow and precision loss."""
     a_arr = np.asarray(a)
     b_arr = np.asarray(b)
-    if np.issubdtype(a_arr.dtype, np.floating) or np.issubdtype(b_arr.dtype, np.floating):
-        return a - b
     if np.issubdtype(a_arr.dtype, np.integer) and np.issubdtype(b_arr.dtype, np.integer):
         if a_arr.dtype in (np.int64, np.uint64) or b_arr.dtype in (np.int64, np.uint64):
             return _to_object_int(a) - _to_object_int(b)
