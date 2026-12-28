@@ -5,17 +5,15 @@ import krippendorff
 
 
 def main() -> None:
-    print("Example from https://en.wikipedia.org/wiki/Krippendorff's_Alpha")
+    print("Example from https://en.wikipedia.org/wiki/Krippendorff%27s_alpha")
     print()
-    reliability_data_str = (
-        "*    *    *    *    *    3    4    1    2    1    1    3    3    *    3",  # coder A
-        "1    *    2    1    3    3    4    3    *    *    *    *    *    *    *",  # coder B
-        "*    *    2    1    3    4    4    *    2    1    1    3    3    *    4",  # coder C
-    )
-    print("\n".join(reliability_data_str))
+    reliability_data = [
+        [np.nan, np.nan, np.nan, np.nan, np.nan, 3, 4, 1, 2, 1, 1, 3, 3, np.nan, 3],
+        [1, np.nan, 2, 1, 3, 3, 4, 3, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan],
+        [np.nan, np.nan, 2, 1, 3, 4, 4, np.nan, 2, 1, 1, 3, 3, np.nan, 4],
+    ]
+    print(np.asarray(reliability_data))
     print()
-
-    reliability_data = [[np.nan if v == "*" else int(v) for v in coder.split()] for coder in reliability_data_str]
 
     print(
         "Krippendorff's alpha for nominal metric: ",

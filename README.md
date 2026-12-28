@@ -8,8 +8,6 @@
 
 Fast computation of [Krippendorff's alpha](https://en.wikipedia.org/wiki/Krippendorff%27s_alpha) agreement measure.
 
-Originally based on [Thomas Grill's implementation](https://github.com/grrrr/krippendorff-alpha).
-
 ## Installation
 
 ```bash
