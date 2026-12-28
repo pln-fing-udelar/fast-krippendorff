@@ -26,11 +26,14 @@ __all__ = [
     "BootstrapResult",
     "CodersAxis",
     "DistanceMetric",
+    "InsufficientRatingsError",
     "KrippendorffResult",
     "LevelOfMeasurement",
     "MetricResultScalarType",
     "ResultScalarType",
     "ValueScalarType",
+    "ZeroDivision",
+    "ZeroExpectedDisagreementError",
     "alpha",
     "bipolar_metric",
     "bootstrap_ci",
@@ -164,6 +167,37 @@ LevelOfMeasurement = (
     | DistanceMetric
 )
 CodersAxis = Literal[0, 1, "rows", "columns", "row", "col", "cols"]
+ZeroDivision = Literal["raise", "nan"] | float | np.floating | np.integer
+
+
+class InsufficientRatingsError(ValueError):
+    """Raised when there are not enough pairable ratings or valid bootstrap resamples to compute alpha."""
+
+
+class ZeroExpectedDisagreementError(ValueError):
+    """Raised when expected disagreement (D_e) is zero, making Krippendorff's alpha undefined."""
+
+
+def _parse_zero_division(zero_division: ZeroDivision) -> float | None:
+    """Validate zero_division and return None for 'raise' or the fallback float value."""
+    if zero_division == "raise":
+        return None
+    if zero_division == "nan":
+        return math.nan
+    if isinstance(zero_division, (int, float, np.integer, np.floating)) and not isinstance(
+        zero_division, (bool, np.bool_)
+    ):
+        val = float(zero_division)
+        if not math.isinf(val):
+            return val
+    raise ValueError(f"Invalid zero_division {zero_division!r}. Expected 'raise', 'nan', or a finite real number.")
+
+
+def _zero_de_result(d_o: Any, dtype: np.dtype, zero_val: float | None) -> AlphaResult[Any]:
+    """Raise ZeroExpectedDisagreementError or return a fallback AlphaResult when D_e == 0."""
+    if zero_val is None:
+        raise ZeroExpectedDisagreementError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+    return AlphaResult(alpha=dtype.type(zero_val), d_o=dtype.type(d_o), d_e=dtype.type(0.0))
 
 
 def _nominal_metric(
@@ -2063,7 +2097,7 @@ def _columns_to_sparse(  # noqa: C901
             unit_map[u] = len(unit_map)
 
     if len(unit_map) == 0:
-        raise ValueError("No valid units found in the table.")
+        raise InsufficientRatingsError("No valid units found in the table.")
 
     # Check duplicate ratings per (coder, unit) pair and collect valid non-missing ratings
     seen_pairs: set[tuple[Any, Any]] = set()
@@ -2081,7 +2115,7 @@ def _columns_to_sparse(  # noqa: C901
             valid_v.append(_normalize_scalar(v))
 
     if len(valid_v) == 0:
-        raise ValueError("No valid non-missing ratings found in the table.")
+        raise InsufficientRatingsError("No valid non-missing ratings found in the table.")
 
     if value_domain is not None:
         domain_arr = _to_domain_array(value_domain)
@@ -2197,6 +2231,22 @@ def _has_pairable_unit(sr: _SparseRatings) -> bool:
     return bool((m_u >= 2).any())
 
 
+def _validate_sparse_domain_and_pairable(obs_sparse: _SparseRatings, *, allow_single_value_domain: bool) -> None:
+    """Validate that obs_sparse has pairable ratings and (unless allowed) more than one domain value."""
+    if len(obs_sparse.domain) == 0:
+        raise InsufficientRatingsError("There has to be more than one value in the domain.")
+    has_pairable = _has_pairable_unit(obs_sparse)
+    if len(obs_sparse.domain) == 1:
+        if not has_pairable:
+            raise InsufficientRatingsError(
+                "There has to be at least one unit with values assigned by at least two coders."
+            )
+        if not allow_single_value_domain:
+            raise ZeroExpectedDisagreementError("There has to be more than one value in the domain.")
+    elif not has_pairable:
+        raise InsufficientRatingsError("There has to be at least one unit with values assigned by at least two coders.")
+
+
 def _prepare_sparse_data_and_domain(  # noqa: C901
     reliability_data: Any = None,
     value_counts: Any = None,
@@ -2209,6 +2259,8 @@ def _prepare_sparse_data_and_domain(  # noqa: C901
     coder_col: Any = _DEFAULT_COL,
     unit_col: Any = _DEFAULT_COL,
     value_col: Any = _DEFAULT_COL,
+    *,
+    allow_single_value_domain: bool = False,
 ) -> tuple[_SparseRatings, npt.NDArray | None, npt.NDArray[np.int_] | None]:
     """Validate and prepare sparse ratings and value_domain without materializing (N, V) for reliability_data."""
     if coders_axis not in (0, 1, "rows", "row", "columns", "col", "cols"):
@@ -2272,7 +2324,7 @@ def _prepare_sparse_data_and_domain(  # noqa: C901
                     if not _is_missing(c) and not _is_missing(u) and not _is_missing(v)
                 ]
                 if len(table_valid_v) == 0:
-                    raise ValueError("No valid non-missing ratings found in the table.")
+                    raise InsufficientRatingsError("No valid non-missing ratings found in the table.")
                 combined_vals = list(dict.fromkeys(table_valid_v + list(all_computed_domain)))
                 effective_domain = _domain_from_raw_values(
                     combined_vals, value_domain=None, level_of_measurement=level_of_measurement
@@ -2285,10 +2337,7 @@ def _prepare_sparse_data_and_domain(  # noqa: C901
             value_domain=effective_domain,
             level_of_measurement=level_of_measurement,
         )
-        if len(obs_sparse.domain) <= 1:
-            raise ValueError("There has to be more than one value in the domain.")
-        if not _has_pairable_unit(obs_sparse):
-            raise ValueError("There has to be at least one unit with values assigned by at least two coders.")
+        _validate_sparse_domain_and_pairable(obs_sparse, allow_single_value_domain=allow_single_value_domain)
         return obs_sparse, all_rel_arr, None
 
     if (reliability_data is None) == (value_counts is None):
@@ -2386,11 +2435,7 @@ def _prepare_sparse_data_and_domain(  # noqa: C901
             raise ValueError("The value domain should be equal to the number of columns of value_counts.")
         obs_sparse = _sparse_from_value_counts(raw_vc, res_domain)
 
-    if len(obs_sparse.domain) <= 1:
-        raise ValueError("There has to be more than one value in the domain.")
-
-    if not _has_pairable_unit(obs_sparse):
-        raise ValueError("There has to be at least one unit with values assigned by at least two coders.")
+    _validate_sparse_domain_and_pairable(obs_sparse, allow_single_value_domain=allow_single_value_domain)
 
     return obs_sparse, all_rel_arr, raw_vc
 
@@ -2420,7 +2465,7 @@ def _compute_expected_coincidences(
             source_name = "all_value_counts"
         all_pairable = all_counts.sum(axis=-1)
         if (all_pairable <= 1).all():
-            raise ValueError(
+            raise InsufficientRatingsError(
                 f"There has to be at least one unit in {source_name} with values assigned by at least two coders."
             )
         all_n_v = (
@@ -2545,6 +2590,7 @@ def _alpha_nominal_sparse(
     obs: _SparseRatings,
     ref: _SparseRatings | None,
     dtype: np.dtype,
+    zero_val: float | None = None,
 ) -> AlphaResult[Any]:
     """Compute nominal Krippendorff's alpha in O(N*M) memory without building a V x V matrix."""
     n_values = len(obs.domain)
@@ -2572,7 +2618,8 @@ def _alpha_nominal_sparse(
             o_num_scaled = int(np.sum(unit_dis_int * (scale_l // (m_o - 1))))
             e_num = int(np.sum(n_v_e_int * (n_e_int - n_v_e_int)))
             if e_num == 0:
-                raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+                do_zero = dtype.type(o_num_scaled) / (dtype.type(n_o_int) * dtype.type(scale_l))
+                return _zero_de_result(do_zero, dtype, zero_val)
             do = dtype.type(o_num_scaled) / (dtype.type(n_o_int) * dtype.type(scale_l))
             de = dtype.type(e_num) / (dtype.type(n_e_int) * dtype.type(n_e_int - 1))
             if ref is None and o_num_scaled * (n_e_int - 1) <= max_exact and e_num * scale_l <= max_exact:
@@ -2587,7 +2634,7 @@ def _alpha_nominal_sparse(
     do_calc = float(np.sum(unit_dis_f / (m_o_f - 1.0))) / n_o_f64
     de_calc = float(np.sum((n_v_e_f64 / n_e_f64) * ((n_e_f64 - n_v_e_f64) / (n_e_f64 - 1.0))))
     if de_calc == 0.0:
-        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+        return _zero_de_result(do_calc, dtype, zero_val)
     return AlphaResult(
         alpha=dtype.type(1) - dtype.type(do_calc / de_calc),
         d_o=dtype.type(do_calc),
@@ -2603,6 +2650,7 @@ def _alpha_1d_squared_sparse(
     *,
     d_mult: int = 1,
     exact_int_z: npt.NDArray[np.int64] | None = None,
+    zero_val: float | None = None,
 ) -> AlphaResult[Any]:
     """Compute Krippendorff's alpha for any 1D squared metric (interval or ordinal mid-ranks) in O(N*M)."""
     n_values = len(obs.domain)
@@ -2644,7 +2692,8 @@ def _alpha_1d_squared_sparse(
             e_s2 = int(np.sum(n_v_e_int * z * z))
             e_num = 2 * (n_e_int * e_s2 - e_s1 * e_s1)
             if e_num == 0:
-                raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+                do_zero = dtype.type(o_num_scaled) / (dtype.type(n_o_int) * dtype.type(scale_l * d_scale))
+                return _zero_de_result(do_zero, dtype, zero_val)
             do = dtype.type(o_num_scaled) / (dtype.type(n_o_int) * dtype.type(scale_l * d_scale))
             de = dtype.type(e_num) / (dtype.type(n_e_int * (n_e_int - 1)) * dtype.type(d_scale))
             if ref is None and o_num_scaled * (n_e_int - 1) <= max_exact and e_num * scale_l <= max_exact:
@@ -2662,7 +2711,8 @@ def _alpha_1d_squared_sparse(
     do_scaled = 2.0 * do_var
     de_scaled = 2.0 * de_var
     if de_scaled == 0.0:
-        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+        do_zero_f = dtype.type(0.0) if do_scaled == 0.0 else dtype.type(do_scaled * (scale * scale))
+        return _zero_de_result(do_zero_f, dtype, zero_val)
     alpha_val = dtype.type(1) - dtype.type(do_scaled / de_scaled)
     if scale == 1.0:
         return AlphaResult(alpha=alpha_val, d_o=dtype.type(do_scaled), d_e=dtype.type(de_scaled))
@@ -2675,6 +2725,7 @@ def _alpha_ordinal_sparse(
     obs: _SparseRatings,
     ref: _SparseRatings | None,
     dtype: np.dtype,
+    zero_val: float | None = None,
 ) -> AlphaResult[Any]:
     """Compute ordinal Krippendorff's alpha via exact 1D mid-rank reduction in O(N*M + V)."""
     n_values = len(obs.domain)
@@ -2683,13 +2734,14 @@ def _alpha_ordinal_sparse(
     n_v_e_int, n_v_e_f64, _, _ = _sparse_marginals(v_r, c_r, n_values, m_r)
     y_domain = np.cumsum(n_v_e_f64) - 0.5 * n_v_e_f64
     exact_two_r = (2 * np.cumsum(n_v_e_int) - n_v_e_int).astype(np.int64) if n_v_e_int is not None else None
-    return _alpha_1d_squared_sparse(obs, ref, y_domain, dtype, d_mult=2, exact_int_z=exact_two_r)
+    return _alpha_1d_squared_sparse(obs, ref, y_domain, dtype, d_mult=2, exact_int_z=exact_two_r, zero_val=zero_val)
 
 
 def _alpha_interval_sparse(
     obs: _SparseRatings,
     ref: _SparseRatings | None,
     dtype: np.dtype,
+    zero_val: float | None = None,
 ) -> AlphaResult[Any]:
     """Compute interval Krippendorff's alpha in O(N*M) memory without building a V x V matrix."""
     domain = obs.domain
@@ -2713,7 +2765,9 @@ def _alpha_interval_sparse(
                 if np.all(doubled == np.floor(doubled)):
                     d_mult = 2
                     exact_int_z = np.rint(doubled).astype(np.int64)
-    return _alpha_1d_squared_sparse(obs, ref, y_domain, dtype, d_mult=d_mult, exact_int_z=exact_int_z)
+    return _alpha_1d_squared_sparse(
+        obs, ref, y_domain, dtype, d_mult=d_mult, exact_int_z=exact_int_z, zero_val=zero_val
+    )
 
 
 def _alpha_circular_sparse(
@@ -2723,6 +2777,7 @@ def _alpha_circular_sparse(
     dtype: np.dtype,
     *,
     u_int: int | None = None,
+    zero_val: float | None = None,
 ) -> AlphaResult[Any]:
     """Compute circular Krippendorff's alpha via exact 2D unit-circle variance in O(N*M)."""
     n_values = len(obs.domain)
@@ -2748,7 +2803,7 @@ def _alpha_circular_sparse(
     do_calc = 0.5 * (do_p + do_q)
     de_calc = 0.5 * (de_p + de_q)
     if de_calc == 0.0:
-        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+        return _zero_de_result(do_calc, dtype, zero_val)
     return AlphaResult(
         alpha=dtype.type(1) - dtype.type(do_calc / de_calc),
         d_o=dtype.type(do_calc),
@@ -2782,7 +2837,7 @@ def _prepare_reference_sparse(
     else:
         return None
     if not _has_pairable_unit(ref_sparse):
-        raise ValueError(
+        raise InsufficientRatingsError(
             f"There has to be at least one unit in {source_name} with values assigned by at least two coders."
         )
     return ref_sparse
@@ -2790,6 +2845,8 @@ def _prepare_reference_sparse(
 
 def _resolve_circular_fast_u(domain: npt.NDArray, param: Any) -> tuple[float, int | None] | None:
     """Return (u_float, u_int_or_None) eligible for matrix-free circular alpha, else None."""
+    if not _is_native_finite_numeric_domain(domain):
+        return None
     if param is None:
         if not _is_all_integer(domain):
             return None
@@ -2818,6 +2875,13 @@ def _is_native_finite_numeric_domain(domain: npt.NDArray) -> bool:
     )
 
 
+def _is_matrix_free_interval_domain(domain: npt.NDArray) -> bool:
+    """Return True if domain is eligible for matrix-free interval evaluation."""
+    return _is_native_finite_numeric_domain(domain) and not (
+        np.issubdtype(domain.dtype, np.integer) and int(np.max(domain)) - int(np.min(domain)) >= (1 << 53)
+    )
+
+
 def _try_alpha_matrix_free(
     obs_sparse: _SparseRatings,
     raw_vc: npt.NDArray[np.int_] | None,
@@ -2826,38 +2890,41 @@ def _try_alpha_matrix_free(
     all_rel_arr: npt.NDArray | None,
     all_value_counts: Any,
     random_coincidences: Any,
+    zero_val: float | None = None,
 ) -> AlphaResult[Any] | None:
     """Compute alpha via exact O(N*M) matrix-free formulas when eligible, else return None."""
     if random_coincidences is not None:
         return None
+    domain = obs_sparse.domain
+    if len(domain) == 1:
+        _distance_metric(level_of_measurement)
+        _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
+        return _zero_de_result(0.0, dtype, zero_val)
     metric_info = _matrix_free_metric_kind(level_of_measurement)
     if metric_info is None or np.empty((), dtype=dtype).real.dtype.itemsize > 8:
         return None
 
     kind, param = metric_info
-    domain = obs_sparse.domain
     if kind == "nominal":
         if raw_vc is not None and _domain_has_duplicates(domain):
             return None
         ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
-        return _alpha_nominal_sparse(obs_sparse, ref_sparse, dtype)
+        return _alpha_nominal_sparse(obs_sparse, ref_sparse, dtype, zero_val=zero_val)
     if kind == "ordinal":
         ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
-        return _alpha_ordinal_sparse(obs_sparse, ref_sparse, dtype)
-    if not _is_native_finite_numeric_domain(domain):
-        return None
+        return _alpha_ordinal_sparse(obs_sparse, ref_sparse, dtype, zero_val=zero_val)
     if kind == "interval":
-        if np.issubdtype(domain.dtype, np.integer) and int(np.max(domain)) - int(np.min(domain)) >= (1 << 53):
+        if not _is_matrix_free_interval_domain(domain):
             return None
         ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
-        return _alpha_interval_sparse(obs_sparse, ref_sparse, dtype)
+        return _alpha_interval_sparse(obs_sparse, ref_sparse, dtype, zero_val=zero_val)
 
     resolved_u = _resolve_circular_fast_u(domain, param)
     if resolved_u is None:
         return None
     u_f, u_int = resolved_u
     ref_sparse = _prepare_reference_sparse(domain, all_rel_arr, all_value_counts)
-    return _alpha_circular_sparse(obs_sparse, ref_sparse, u_f, dtype, u_int=u_int)
+    return _alpha_circular_sparse(obs_sparse, ref_sparse, u_f, dtype, u_int=u_int, zero_val=zero_val)
 
 
 @overload
@@ -2876,6 +2943,7 @@ def alpha(
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
     return_components: Literal[False] = ...,
+    zero_division: ZeroDivision = ...,
 ) -> float: ...
 
 
@@ -2895,6 +2963,7 @@ def alpha(
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
     return_components: Literal[False] = ...,
+    zero_division: ZeroDivision = ...,
 ) -> float | complex | np.inexact: ...
 
 
@@ -2914,6 +2983,7 @@ def alpha(
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
     return_components: Literal[True],
+    zero_division: ZeroDivision = ...,
 ) -> AlphaResult[Any]: ...
 
 
@@ -2933,6 +3003,7 @@ def alpha(
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
     return_components: bool,
+    zero_division: ZeroDivision = ...,
 ) -> float | complex | np.inexact | AlphaResult[Any]: ...
 
 
@@ -2951,6 +3022,7 @@ def alpha(
     all_value_counts: Any = None,
     random_coincidences: Any = None,
     return_components: bool = False,
+    zero_division: ZeroDivision = "raise",
 ) -> Any:
     """Compute Krippendorff's alpha.
 
@@ -3035,6 +3107,14 @@ def alpha(
         (which also provides `.do` and `.de` attributes), where `d_o` is observed disagreement
         and `d_e` is expected disagreement.
 
+    zero_division : {"raise", "nan"} or float, default="raise"
+        Behavior when expected disagreement `d_e` is zero (e.g., unanimous ratings where every
+        pairable rating has the same value).
+        - `"raise"`: raise `ZeroExpectedDisagreementError` (a `ValueError` subclass).
+        - `"nan"` (or `np.nan`): return `NaN` cast to `dtype`.
+        - A finite real number (e.g., `1.0`): return that fallback value cast to `dtype`.
+        Insufficient pairable ratings still raise `InsufficientRatingsError`.
+
     Returns
     -------
     alpha : float, complex, np.inexact, or AlphaResult
@@ -3116,6 +3196,7 @@ def alpha(
     >>> print(round(alpha(bip_data, level_of_measurement="bipolar"), 4))
     0.7826
     """
+    zero_val = _parse_zero_division(zero_division)
     obs_sparse, all_rel_arr, raw_vc = _prepare_sparse_data_and_domain(
         reliability_data=reliability_data,
         value_counts=value_counts,
@@ -3128,6 +3209,7 @@ def alpha(
         coder_col=coder_col,
         unit_col=unit_col,
         value_col=value_col,
+        allow_single_value_domain=zero_val is not None,
     )
     value_domain = obs_sparse.domain
 
@@ -3145,6 +3227,7 @@ def alpha(
         all_rel_arr=all_rel_arr,
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
+        zero_val=zero_val,
     )
     if fast_res is not None:
         return fast_res if return_components else fast_res.alpha
@@ -3188,7 +3271,8 @@ def alpha(
             de = (e * d).sum() / e.sum()
 
     if de == 0:
-        raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+        res_zero = _zero_de_result(do, dtype, zero_val)
+        return res_zero if return_components else res_zero.alpha
 
     alpha_val: Any = None
     if not has_ref and e_num is not None:
@@ -3790,7 +3874,7 @@ def _finalize_bootstrap_result(
     valid_alphas = alpha_star[np.isfinite(alpha_star)]
     n_invalid = n_resamples - len(valid_alphas)
     if len(valid_alphas) < 2:
-        raise ValueError(
+        raise InsufficientRatingsError(
             "Fewer than 2 valid bootstrap resamples could be estimated "
             "(resamples had zero expected disagreement or fewer than 2 pairable ratings)."
         )
