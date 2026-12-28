@@ -56,6 +56,26 @@ jobs:
       - name: Run example
         run: uv run python example.py
 
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install uv and set the python version
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: '3.13'
+      - name: Install the project
+        run: uv sync --locked
+      - name: Install optional interop frameworks (CPU-only)
+        run: |
+          uv pip install --index https://download.pytorch.org/whl/cpu torch
+          uv pip install pandas polars jax
+      - name: Verify framework imports and run interop smoke tests
+        run: |
+          uv run --no-sync python -c "import pandas, polars, torch, jax; print(f'pandas={pandas.__version__} polars={polars.__version__} torch={torch.__version__} jax={jax.__version__}')"
+          uv run --no-sync pytest tests/test_real_frameworks_interop.py -v
+
   upload-coverage:
     needs: build
     runs-on: ubuntu-latest
