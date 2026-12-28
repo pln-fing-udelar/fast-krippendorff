@@ -10,7 +10,7 @@ The module naming follows the one from the Wikipedia link.
 import math
 import numbers
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from typing import Any, Generic, Literal, NamedTuple, Protocol, TypeVar, overload
 
@@ -611,31 +611,36 @@ def _circular_scaled_diff(
     return out
 
 
-def _normalize_circumference(circumference: float | np.floating | None) -> Any:
+def _is_finite_real_scalar(val: Any) -> bool:
+    """Return True if val is a finite real scalar (excluding booleans)."""
+    if isinstance(val, (bool, np.bool_)):
+        return False
+    if isinstance(val, (int, np.integer, Fraction)):
+        return True
+    if isinstance(val, np.floating):
+        return bool(np.isfinite(val))
+    if isinstance(val, numbers.Real):
+        return math.isfinite(val)
+    return False
+
+
+def _normalize_circumference(circumference: float | np.floating | np.integer | Fraction | None) -> Any:
     """Validate and normalize circumference parameter."""
     if circumference is None:
         return None
-    if isinstance(circumference, (int, np.integer)):
-        if circumference <= 0:
-            raise ValueError("Circumference must be a finite, positive number.")
-        return int(circumference)
-    if (
-        not isinstance(circumference, (numbers.Real, np.floating))
-        or not np.isfinite(circumference)
-        or circumference <= 0
-    ):
+    if not _is_finite_real_scalar(circumference) or circumference <= 0:
         raise ValueError("Circumference must be a finite, positive number.")
     return _to_int_if_integral(circumference)
 
 
 def circular_metric(
-    circumference: float | np.floating | None = None,
+    circumference: float | np.floating | np.integer | Fraction | None = None,
 ) -> DistanceMetric:
     """Distance metric factory for circular data.
 
     Parameters
     ----------
-    circumference : float, optional
+    circumference : float, int, or Fraction, optional
         Circumference U of the circular scale (period before values repeat).
         If None, U is calculated as `max(values) - min(values) + 1` for discrete integer categories.
 
@@ -878,9 +883,7 @@ def _normalize_endpoint(val: Any, name: str) -> Any:
     """Validate and normalize a scale endpoint."""
     if val is None:
         return None
-    if isinstance(val, (int, np.integer)):
-        return int(val)
-    if not (isinstance(val, (numbers.Real, np.floating)) and np.isfinite(val)):
+    if not _is_finite_real_scalar(val):
         raise ValueError(f"{name} must be a finite number.")
     return _to_int_if_integral(val)
 
@@ -926,16 +929,16 @@ def _val_greater_than(arr: npt.NDArray, bound: Any) -> bool:
 
 
 def bipolar_metric(
-    low: float | np.floating | None = None,
-    high: float | np.floating | None = None,
+    low: float | np.floating | np.integer | Fraction | None = None,
+    high: float | np.floating | np.integer | Fraction | None = None,
 ) -> DistanceMetric:
     """Distance metric factory for bipolar data.
 
     Parameters
     ----------
-    low : float, optional
+    low : float, int, or Fraction, optional
         The lowest possible value on the bipolar scale. If None, defaults to `min(values)`.
-    high : float, optional
+    high : float, int, or Fraction, optional
         The highest possible value on the bipolar scale. If None, defaults to `max(values)`.
 
     Returns
@@ -1131,7 +1134,7 @@ def _distance_metric(level_of_measurement: LevelOfMeasurement) -> DistanceMetric
     metric : callable
         Distance callable.
     """
-    return {
+    metrics: dict[str, Any] = {
         "nominal": _nominal_metric,
         "ordinal": _ordinal_metric,
         "interval": _interval_metric,
@@ -1141,7 +1144,16 @@ def _distance_metric(level_of_measurement: LevelOfMeasurement) -> DistanceMetric
         "polar": _bipolar_metric,
         "jaccard": _jaccard_metric,
         "masi": _masi_metric,
-    }.get(level_of_measurement, level_of_measurement)  # ty:ignore[invalid-return-type]
+    }
+    if isinstance(level_of_measurement, str):
+        try:
+            return metrics[level_of_measurement]
+        except KeyError as exc:
+            valid = ", ".join(repr(k) for k in metrics)
+            raise ValueError(
+                f"Unknown level_of_measurement {level_of_measurement!r}. Expected one of {valid}, or a callable."
+            ) from exc
+    return level_of_measurement
 
 
 def _reliability_data_to_value_counts(
@@ -1178,13 +1190,30 @@ def _reliability_data_to_value_counts(
 
     rd = reliability_data.T[..., np.newaxis]
     vd = value_domain[np.newaxis, np.newaxis, :]
-    if (
-        np.issubdtype(reliability_data.dtype, np.integer)
-        and np.issubdtype(value_domain.dtype, np.integer)
-        and np.issubdtype(np.result_type(reliability_data.dtype, value_domain.dtype), np.floating)
+    rd_is_int = np.issubdtype(reliability_data.dtype, np.integer)
+    vd_is_int = np.issubdtype(value_domain.dtype, np.integer)
+    if (rd_is_int or vd_is_int) and np.issubdtype(
+        common_dtype := np.result_type(reliability_data.dtype, value_domain.dtype), np.floating
     ):
-        return (rd.astype(object) == vd.astype(object)).sum(axis=1)
+        if _needs_object_int_arithmetic(reliability_data, value_domain, common_dtype):
+            return (rd.astype(object) == vd.astype(object)).sum(axis=1)
     return (rd == vd).sum(axis=1)
+
+
+def _is_column_mapping(data: Any) -> bool:
+    """Return True if data is a non-empty column-oriented mapping of ordered sequences/iterables."""
+    return (
+        isinstance(data, Mapping)
+        and len(data) > 0
+        and all(
+            (
+                isinstance(v, (list, tuple, np.ndarray))
+                or (hasattr(v, "__iter__") and not isinstance(v, (str, bytes, set, frozenset)))
+            )
+            and not isinstance(v, Mapping)
+            for v in data.values()
+        )
+    )
 
 
 def _is_dict_reliability_data(data: Any) -> bool:
@@ -1192,13 +1221,7 @@ def _is_dict_reliability_data(data: Any) -> bool:
     if hasattr(data, "columns") or hasattr(data, "to_numpy"):
         return False
     if isinstance(data, Mapping):
-        if len(data) > 0 and all(
-            (isinstance(v, (list, tuple, np.ndarray)) or (hasattr(v, "__iter__") and not isinstance(v, (str, bytes))))
-            and not isinstance(v, Mapping)
-            for v in data.values()
-        ):
-            return False
-        return True
+        return not _is_column_mapping(data)
     if (
         isinstance(data, Sequence)
         and not isinstance(data, (str, bytes))
@@ -1286,6 +1309,20 @@ def _normalize_scalar(val: Any) -> Any:
     return val
 
 
+def _columns_to_2d_object_array(cols_data: list[list[Any]]) -> npt.NDArray:
+    """Build a 2D (rows, cols) object array from column lists without expanding sequence cells."""
+    if len(cols_data) == 0:
+        return np.empty((0, 0), dtype=object)
+    n_rows = len(cols_data[0])
+    if any(len(col) != n_rows for col in cols_data):
+        raise ValueError("All columns must have the same length.")
+    arr = np.empty((n_rows, len(cols_data)), dtype=object)
+    for j, col in enumerate(cols_data):
+        for i, val in enumerate(col):
+            arr[i, j] = val
+    return arr
+
+
 def _to_numpy_array(data: Any, dtype: Any = None) -> npt.NDArray:  # noqa: C901
     """Convert array-like, tensor, or dataframe to a numpy ndarray without forcing framework imports."""
     if hasattr(data, "detach") and callable(data.detach):
@@ -1308,9 +1345,7 @@ def _to_numpy_array(data: Any, dtype: Any = None) -> npt.NDArray:  # noqa: C901
             else:
                 cols_data = None
             if cols_data is not None:
-                if len(cols_data) == 0:
-                    return np.empty((0, 0), dtype=dtype if dtype is not None else object)
-                extracted = np.asarray(cols_data, dtype=object).T
+                extracted = _columns_to_2d_object_array(cols_data)
                 return np.asarray(extracted, dtype=dtype) if dtype is not None else extracted
         except Exception:
             pass
@@ -1330,16 +1365,8 @@ def _to_numpy_array(data: Any, dtype: Any = None) -> npt.NDArray:  # noqa: C901
         data = np.from_dlpack(data)
     elif hasattr(data, "values") and not callable(data.values):
         data = np.asarray(data.values)
-    elif (
-        isinstance(data, Mapping)
-        and len(data) > 0
-        and all(
-            (isinstance(v, (list, tuple, np.ndarray)) or (hasattr(v, "__iter__") and not isinstance(v, (str, bytes))))
-            and not isinstance(v, Mapping)
-            for v in data.values()
-        )
-    ):
-        data = np.asarray([list(v) for v in data.values()], dtype=object).T
+    elif _is_column_mapping(data):
+        data = _columns_to_2d_object_array([list(v) for v in data.values()])
     else:
         data = np.asarray(data)
     return np.asarray(data, dtype=dtype) if dtype is not None else np.asarray(data)
@@ -1398,44 +1425,96 @@ def _is_numeric_scalar(val: Any) -> bool:
     return isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool)
 
 
-def _to_domain_array(domain_values: Any) -> npt.NDArray:  # noqa: C901
-    """Convert domain values to a 1-D ndarray, preserving object dtype for heterogeneous types."""
-    if isinstance(domain_values, np.ndarray) and domain_values.dtype != object:
-        return domain_values
-    domain_list = (
-        list(domain_values)
-        if hasattr(domain_values, "__iter__") and not isinstance(domain_values, (str, bytes))
-        else list(np.asarray(domain_values))
-    )
+def _unwrap_framework_array(data: Any) -> Any:
+    """Unwrap framework tensors, Series, and Array-API/DLPack/CuPy objects into a NumPy ndarray."""
+    if isinstance(data, np.ndarray):
+        return data
+    if hasattr(data, "detach") and callable(data.detach):
+        data = data.detach()
+    if hasattr(data, "cpu") and callable(data.cpu):
+        data = data.cpu()
+    if hasattr(data, "to_numpy") and callable(data.to_numpy):
+        return np.asarray(data.to_numpy())
+    if hasattr(data, "numpy") and callable(data.numpy):
+        return np.asarray(data.numpy())
+    if (
+        not isinstance(data, Mapping)
+        and getattr(data, "__cuda_array_interface__", None) is not None
+        and callable(getattr(data, "get", None))
+    ):
+        return np.asarray(data.get())
+    if callable(getattr(data, "__array__", None)) or getattr(data, "__array_interface__", None) is not None:
+        return np.asarray(data)
+    if callable(getattr(data, "__dlpack__", None)):
+        return np.from_dlpack(data)
+    return data
+
+
+def _to_domain_array(domain_values: Any, *, allow_duplicates: bool = False) -> npt.NDArray:  # noqa: C901
+    """Convert domain values to a validated 1-D ndarray with no missing (or duplicate) entries."""
+    domain_values = _unwrap_framework_array(domain_values)
+    if isinstance(domain_values, np.ndarray):
+        if domain_values.ndim != 1:
+            raise ValueError("The value_domain must be a 1D array.")
+        if domain_values.dtype != object:
+            kind = domain_values.dtype.kind
+            if (
+                (kind == "f" and np.isnan(domain_values).any())
+                or (kind == "c" and (np.isnan(domain_values.real) | np.isnan(domain_values.imag)).any())
+                or (kind in {"M", "m"} and np.isnat(domain_values).any())
+            ):
+                raise ValueError("The value_domain cannot contain missing values.")
+            if not allow_duplicates and len(np.unique(domain_values)) != len(domain_values):
+                raise ValueError("The value_domain must not contain duplicate values.")
+            return domain_values
+        domain_list = list(domain_values)
+    else:
+        if isinstance(domain_values, (str, bytes)) or not hasattr(domain_values, "__iter__"):
+            raise ValueError("The value_domain must be a 1D array.")
+        domain_list = list(domain_values)
+
+    if any(isinstance(v, (list, np.ndarray)) for v in domain_list):
+        raise ValueError("The value_domain must be a 1D array.")
+    if any(_is_missing(v) for v in domain_list):
+        raise ValueError("The value_domain cannot contain missing values.")
+
+    norm_list = [_normalize_scalar(v) for v in domain_list]
+    if not allow_duplicates:
+        try:
+            has_duplicates = len(set(norm_list)) != len(norm_list)
+        except TypeError as exc:
+            raise ValueError("The value_domain must contain hashable values.") from exc
+        if has_duplicates:
+            raise ValueError("The value_domain must not contain duplicate values.")
+
     if all(isinstance(v, (float, np.floating)) for v in domain_list):
         return np.asarray(domain_list)
-    domain_list = [_normalize_scalar(v) for v in domain_list]
-    if all(isinstance(v, bool) for v in domain_list):
-        return np.asarray(domain_list, dtype=bool)
-    if all(isinstance(v, str) for v in domain_list):
-        return np.asarray(domain_list)
-    if all(isinstance(v, bytes) for v in domain_list):
-        return np.asarray(domain_list)
-    if all(isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in domain_list):
-        as_arr = np.asarray(domain_list)
+    if all(isinstance(v, bool) for v in norm_list):
+        return np.asarray(norm_list, dtype=bool)
+    if all(isinstance(v, str) for v in norm_list):
+        return np.asarray(norm_list)
+    if all(isinstance(v, bytes) for v in norm_list):
+        return np.asarray(norm_list)
+    if all(isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in norm_list):
+        as_arr = np.asarray(norm_list)
         if np.issubdtype(as_arr.dtype, np.integer):
             return as_arr
-        arr = np.empty(len(domain_list), dtype=object)
-        for i, v in enumerate(domain_list):
+        arr = np.empty(len(norm_list), dtype=object)
+        for i, v in enumerate(norm_list):
             arr[i] = v
         return arr
-    if all(_is_numeric_scalar(v) for v in domain_list):
-        as_arr = np.asarray(domain_list)
+    if all(_is_numeric_scalar(v) for v in norm_list):
+        as_arr = np.asarray(norm_list)
         if (
             as_arr.dtype != object
             and as_arr.ndim == 1
-            and len(as_arr) == len(domain_list)
-            and len(set(as_arr.tolist())) == len(set(domain_list))
-            and all(v == arr_v.item() for v, arr_v in zip(domain_list, as_arr, strict=True))
+            and len(as_arr) == len(norm_list)
+            and len(set(as_arr.tolist())) == len(set(norm_list))
+            and all(v == arr_v.item() for v, arr_v in zip(norm_list, as_arr, strict=True))
         ):
             return as_arr
-    arr = np.empty(len(domain_list), dtype=object)
-    for i, v in enumerate(domain_list):
+    arr = np.empty(len(norm_list), dtype=object)
+    for i, v in enumerate(norm_list):
         arr[i] = v
     return _to_pure_integer_if_all_integral(arr)
 
@@ -1512,7 +1591,7 @@ def _validate_inferred_domain(domain_arr: npt.NDArray, level_of_measurement: Lev
 
 def _domain_from_raw_values(
     distinct_values: Sequence[Any],
-    value_domain: npt.ArrayLike | Iterable[Any] | None,
+    value_domain: Any,
     level_of_measurement: LevelOfMeasurement,
 ) -> npt.NDArray:
     """Compute and validate the value domain from extracted mapping values."""
@@ -1539,7 +1618,7 @@ def _domain_from_raw_values(
 
 def _dict_reliability_data_to_value_counts(
     data: Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]],
-    value_domain: npt.ArrayLike | Iterable[Any] | None,
+    value_domain: Any,
     level_of_measurement: LevelOfMeasurement,
 ) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
     """Convert dictionary-based reliability data directly into value counts."""
@@ -1564,18 +1643,24 @@ def _dict_reliability_data_to_value_counts(
     return value_counts, domain_arr
 
 
-def _domain_from_reliability_data(reliability_data: npt.NDArray) -> npt.NDArray:
+def _domain_from_reliability_data(
+    reliability_data: npt.NDArray, *, allow_arbitrary_objects: bool = False
+) -> npt.NDArray:
     """Extract unique non-missing values from reliability data."""
     kind = reliability_data.dtype.kind
     if kind in {"i", "u", "b"}:
         return np.unique(reliability_data)
     elif kind == "f":
         return np.unique(reliability_data[~np.isnan(reliability_data)])
-    elif kind in {"U", "S"}:
+    elif kind == "U":
         return np.unique(reliability_data[reliability_data != "nan"])
+    elif kind == "S":
+        return np.unique(reliability_data[reliability_data != b"nan"])
     elif kind == "O":
         unique_vals = list(dict.fromkeys(_normalize_scalar(v) for v in reliability_data.flat if not _is_missing(v)))
-        if len(unique_vals) > 0 and all(
+        if len(unique_vals) == 0:
+            return np.empty(0, dtype=object)
+        if allow_arbitrary_objects or all(
             _is_numeric_scalar(v) or isinstance(v, (str, bytes, bool, frozenset)) for v in unique_vals
         ):
             if not any(isinstance(v, frozenset) for v in unique_vals):
@@ -1628,7 +1713,7 @@ def _columns_to_value_counts(  # noqa: C901
     c_list: list[Any],
     u_list: list[Any],
     v_list: list[Any],
-    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    value_domain: Any = None,
     *,
     level_of_measurement: LevelOfMeasurement = "nominal",
 ) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
@@ -1690,7 +1775,7 @@ def table_to_value_counts(
     coder_col: Any,
     unit_col: Any,
     value_col: Any,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    value_domain: Any = None,
     *,
     level_of_measurement: LevelOfMeasurement = "nominal",
 ) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
@@ -1735,20 +1820,26 @@ def _validate_value_counts_array(raw_counts: Any, name: str) -> npt.NDArray[np.i
         raise ValueError(f"The {name} must be a 2D array.")
     is_int = np.issubdtype(counts.dtype, np.integer)
     is_float = np.issubdtype(counts.dtype, np.floating)
+    int_max = np.iinfo(np.int_).max
     if (
         not (is_int or is_float)
         or not np.isfinite(counts).all()
         or (counts < 0).any()
-        or (is_float and not ((counts % 1 == 0).all() and (counts < float(np.iinfo(np.int_).max + 1)).all()))
+        or (is_int and counts.size > 0 and int(counts.max()) > int_max)
+        or (is_float and not ((counts % 1 == 0).all() and (counts < float(int_max + 1)).all()))
     ):
         raise ValueError(f"The {name} must contain finite, non-negative integer counts.")
-    return counts.astype(np.int_, copy=False)
+    counts_int = counts.astype(np.int_, copy=False)
+    if counts_int.size > 0 and counts_int.shape[1] > 1 and int(counts_int.max()) > int_max // counts_int.shape[1]:
+        if any(sum(int(x) for x in row) > int_max for row in counts_int):
+            raise ValueError(f"Row sums of {name} exceed the maximum supported integer size.")
+    return counts_int
 
 
 def _prepare_data_and_domain(  # noqa: C901
     reliability_data: Any = None,
     value_counts: Any = None,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    value_domain: Any = None,
     level_of_measurement: LevelOfMeasurement = "interval",
     all_reliability_data: Any = None,
     all_value_counts: Any = None,
@@ -1804,9 +1895,11 @@ def _prepare_data_and_domain(  # noqa: C901
         if len(c_list) == 0:
             raise ValueError("The provided table is empty.")
 
-        effective_domain: npt.ArrayLike | Iterable[Any] | None = value_domain
+        effective_domain: Any = value_domain
         if all_rel_arr is not None:
-            all_computed_domain = _domain_from_reliability_data(all_rel_arr)
+            all_computed_domain = _domain_from_reliability_data(
+                all_rel_arr, allow_arbitrary_objects=value_domain is not None
+            )
             if value_domain is not None:
                 effective_domain = _to_domain_array(value_domain)
                 if not set(all_computed_domain).issubset(set(effective_domain)):
@@ -1859,7 +1952,9 @@ def _prepare_data_and_domain(  # noqa: C901
                 rel_arr = rel_arr.T
             if all_reliability_data is not None:
                 assert all_rel_arr is not None
-                all_computed_domain = _domain_from_reliability_data(all_rel_arr)
+                all_computed_domain = _domain_from_reliability_data(
+                    all_rel_arr, allow_arbitrary_objects=value_domain is not None
+                )
             else:
                 all_computed_domain = None
 
@@ -1868,7 +1963,9 @@ def _prepare_data_and_domain(  # noqa: C901
                 if all_computed_domain is not None:
                     extra_vals = extra_vals + list(all_computed_domain)
                 rel_arr = _clean_object_array(rel_arr, extra_vals=extra_vals if extra_vals else None)
-            computed_value_domain = _domain_from_reliability_data(rel_arr)
+            computed_value_domain = _domain_from_reliability_data(
+                rel_arr, allow_arbitrary_objects=value_domain is not None
+            )
 
             if all_computed_domain is not None:
                 combined_vals = list(dict.fromkeys(list(computed_value_domain) + list(all_computed_domain)))
@@ -1904,7 +2001,7 @@ def _prepare_data_and_domain(  # noqa: C901
         if value_domain is None:
             res_domain = np.arange(res_counts.shape[1])
         else:
-            res_domain = _to_domain_array(value_domain)
+            res_domain = _to_domain_array(value_domain, allow_duplicates=all_rel_arr is None)
 
         if res_counts.shape[1] != len(res_domain):
             raise ValueError("The value domain should be equal to the number of columns of value_counts.")
@@ -1929,7 +2026,7 @@ def _compute_expected_coincidences(
     """Compute optional precomputed coincidence matrix e, marginal counts dist_n_v, and reference flag."""
     if all_rel_arr is not None or all_value_counts is not None:
         if all_rel_arr is not None:
-            all_computed_domain = _domain_from_reliability_data(all_rel_arr)
+            all_computed_domain = _domain_from_reliability_data(all_rel_arr, allow_arbitrary_objects=True)
             if not set(all_computed_domain).issubset(set(value_domain)):
                 raise ValueError("The reference reliability data contains out-of-domain values.")
             all_counts = _reliability_data_to_value_counts(all_rel_arr, value_domain)
@@ -1969,7 +2066,7 @@ def _compute_expected_coincidences(
 def alpha(
     reliability_data: Any = ...,
     value_counts: Any = ...,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
+    value_domain: Any = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: type[float] | np.dtype[np.floating] = ...,
     *,
@@ -1988,7 +2085,7 @@ def alpha(
 def alpha(
     reliability_data: Any = ...,
     value_counts: Any = ...,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
+    value_domain: Any = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: npt.DTypeLike = ...,
     *,
@@ -2007,7 +2104,7 @@ def alpha(
 def alpha(
     reliability_data: Any = ...,
     value_counts: Any = ...,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
+    value_domain: Any = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: npt.DTypeLike = ...,
     *,
@@ -2026,7 +2123,7 @@ def alpha(
 def alpha(
     reliability_data: Any = ...,
     value_counts: Any = ...,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = ...,
+    value_domain: Any = ...,
     level_of_measurement: LevelOfMeasurement = ...,
     dtype: npt.DTypeLike = ...,
     *,
@@ -2044,7 +2141,7 @@ def alpha(
 def alpha(
     reliability_data: Any = None,
     value_counts: Any = None,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    value_domain: Any = None,
     level_of_measurement: LevelOfMeasurement = "interval",
     dtype: npt.DTypeLike = DEFAULT_DTYPE,
     *,
@@ -2807,13 +2904,13 @@ def _eval_marginal_dep_resample(
 def bootstrap_ci(  # noqa: C901
     reliability_data: Any = None,
     value_counts: Any = None,
-    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    value_domain: Any = None,
     level_of_measurement: LevelOfMeasurement = "interval",
     dtype: npt.DTypeLike = DEFAULT_DTYPE,
     *,
     confidence_level: float = 0.95,
     n_resamples: int = 2000,
-    alternative_threshold: float | None = None,
+    alternative_threshold: float | np.floating | np.integer | None = None,
     method: Literal["percentile", "bca", "basic", "normal"] = "percentile",
     random_state: int | np.random.Generator | np.random.RandomState | None = None,
     all_reliability_data: Any = None,
@@ -2925,9 +3022,9 @@ def bootstrap_ci(  # noqa: C901
 
     if alternative_threshold is not None:
         if not (
-            isinstance(alternative_threshold, (int, float, np.floating))
+            isinstance(alternative_threshold, (int, float, np.integer, np.floating))
+            and not isinstance(alternative_threshold, (bool, np.bool_))
             and np.isfinite(alternative_threshold)
-            and not isinstance(alternative_threshold, bool)
         ):
             raise ValueError("alternative_threshold must be a finite real number.")
 
