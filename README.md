@@ -51,9 +51,9 @@ print("Krippendorff's alpha:", alpha)
 
 > **Note:** Column-oriented dicts of sequences (`{"coder_1": [3, 1, 2, None], "coder_2": [3, 2, 2, 4]}`) follow the same DataFrame convention (keys are columns, so pass `coders_axis="columns"` when keys are coders), whereas nested dict-of-dicts (`{"coder_1": {"u1": 3, ...}, "coder_2": {...}}`) always map coders to unit dicts.
 
-#### 2. Long format (Annotations table: `unit_id`, `coder_id`, `score`)
+#### 2. Long / tidy format (Annotations table: `unit_id`, `coder_id`, `score`)
 
-When annotations are stored as one row per rating:
+When annotations are stored as one row per rating (DataFrame, mapping of columns, or sequence of records), pass `coder_col`, `unit_col`, and `value_col` directly to `alpha` or `bootstrap_ci` (or convert once with `table_to_value_counts`):
 
 ```python
 import pandas as pd
@@ -65,10 +65,19 @@ df = pd.DataFrame({
     "score": [4, 4, 2, 3, 2, 5, 5],
 })
 
-# Pivot into a matrix with coders as rows and units as columns:
-matrix = df.pivot(index="coder_id", columns="unit_id", values="score").to_numpy()
-alpha = krippendorff.alpha(reliability_data=matrix, level_of_measurement="interval")
+alpha = krippendorff.alpha(
+    df,
+    coder_col="coder_id",
+    unit_col="unit_id",
+    value_col="score",
+    level_of_measurement="interval",
+)
 print("Krippendorff's alpha:", alpha)
+
+# Or convert once to (value_counts, value_domain) for reuse:
+value_counts, value_domain = krippendorff.table_to_value_counts(
+    df, coder_col="coder_id", unit_col="unit_id", value_col="score"
+)
 ```
 
 ### Bootstrap Confidence Intervals and Significance Testing

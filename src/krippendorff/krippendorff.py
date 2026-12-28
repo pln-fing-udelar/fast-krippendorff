@@ -34,6 +34,7 @@ __all__ = [
     "bootstrap_ci",
     "circular_metric",
     "polar_metric",
+    "table_to_value_counts",
 ]
 
 
@@ -892,11 +893,6 @@ def _coincidences(
     dtype : data-type
         Result and computation data-type.
 
-    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
-        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
-        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
-        and columns are coders.
-
     Returns
     -------
     o : ndarray, with shape (V, V)
@@ -946,11 +942,6 @@ def _random_coincidences(
     dtype : data-type
         Result and computation data-type.
 
-    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
-        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
-        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
-        and columns are coders.
-
     Returns
     -------
     e : ndarray, with shape (V, V)
@@ -981,11 +972,6 @@ def _distances(
 
     dtype : data-type
         Result and computation data-type.
-
-    coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default="rows"
-        Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
-        `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
-        and columns are coders.
 
     Returns
     -------
@@ -1108,6 +1094,7 @@ def _is_missing(val: Any) -> bool:
     return False
 
 
+_DEFAULT_COL: Any = object()
 _FLOAT_SAFE_DF_DTYPES = frozenset({"Float32", "Float64", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32"})
 
 
@@ -1436,6 +1423,143 @@ def _domain_from_reliability_data(reliability_data: npt.NDArray) -> npt.NDArray:
     raise ValueError(f"Don't know how to construct value domain for dtype kind {kind}.")
 
 
+def _extract_table_columns(
+    table: Any, coder_col: Any, unit_col: Any, value_col: Any
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Extract coder, unit, and value columns from tabular data."""
+    is_column_accessible = (
+        isinstance(table, Mapping)
+        or hasattr(table, "columns")
+        or (hasattr(table, "dtype") and getattr(table.dtype, "names", None) is not None)
+    )
+    if is_column_accessible:
+        cols_cache: dict[Any, list[Any]] = {}
+        for col in (coder_col, unit_col, value_col):
+            try:
+                if col not in cols_cache:
+                    cols_cache[col] = list(table[col])
+            except TypeError:
+                pass
+
+        def _get_col(col: Any) -> list[Any]:
+            try:
+                if col in cols_cache:
+                    return list(cols_cache[col])
+            except TypeError:
+                pass
+            return list(table[col])
+
+        return _get_col(coder_col), _get_col(unit_col), _get_col(value_col)
+    c_list: list[Any] = []
+    u_list: list[Any] = []
+    v_list: list[Any] = []
+    for row in table:
+        c_list.append(row[coder_col])
+        u_list.append(row[unit_col])
+        v_list.append(row[value_col])
+    return c_list, u_list, v_list
+
+
+def _columns_to_value_counts(  # noqa: C901
+    c_list: list[Any],
+    u_list: list[Any],
+    v_list: list[Any],
+    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    *,
+    level_of_measurement: LevelOfMeasurement = "nominal",
+) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
+    """Convert extracted (coder, unit, value) column lists into (value_counts, value_domain)."""
+    if not (len(c_list) == len(u_list) == len(v_list)):
+        raise ValueError("Columns coder_col, unit_col, and value_col must all have the same length.")
+    if len(c_list) == 0:
+        raise ValueError("The provided table is empty.")
+
+    # Register each non-missing unit first so units with all-missing ratings are retained
+    unit_map: dict[Any, int] = {}
+    for u in u_list:
+        if not _is_missing(u) and u not in unit_map:
+            unit_map[u] = len(unit_map)
+
+    if len(unit_map) == 0:
+        raise ValueError("No valid units found in the table.")
+
+    # Check duplicate ratings per (coder, unit) pair and collect valid non-missing ratings
+    seen_pairs: set[tuple[Any, Any]] = set()
+    valid_u_indices: list[int] = []
+    valid_v: list[Any] = []
+    for c, u, v in zip(c_list, u_list, v_list, strict=True):
+        if _is_missing(c) or _is_missing(u):
+            continue
+        pair = (c, u)
+        if pair in seen_pairs:
+            raise ValueError(f"Coder {c!r} has duplicate ratings for unit {u!r}.")
+        seen_pairs.add(pair)
+        if not _is_missing(v):
+            valid_u_indices.append(unit_map[u])
+            valid_v.append(_normalize_scalar(v))
+
+    if len(valid_v) == 0:
+        raise ValueError("No valid non-missing ratings found in the table.")
+
+    if value_domain is not None:
+        domain_arr = _to_domain_array(value_domain)
+    else:
+        distinct_v = list(dict.fromkeys(valid_v))
+        domain_arr = _domain_from_raw_values(distinct_v, value_domain=None, level_of_measurement=level_of_measurement)
+
+    val_map = {val: i for i, val in enumerate(domain_arr)}
+    if value_domain is not None and any(v not in val_map for v in valid_v):
+        raise ValueError("The reliability data contains out-of-domain values.")
+
+    unit_arr = np.array(valid_u_indices, dtype=np.int_)
+    val_arr = np.array([val_map[v] for v in valid_v], dtype=np.int_)
+    value_counts = np.zeros((len(unit_map), len(domain_arr)), dtype=np.int_)
+    np.add.at(value_counts, (unit_arr, val_arr), 1)
+
+    return value_counts, domain_arr
+
+
+def table_to_value_counts(
+    table: Any,
+    coder_col: Any,
+    unit_col: Any,
+    value_col: Any,
+    value_domain: npt.ArrayLike | Iterable[Any] | None = None,
+    *,
+    level_of_measurement: LevelOfMeasurement = "nominal",
+) -> tuple[npt.NDArray[np.int_], npt.NDArray]:
+    """Convert a long/tidy tabular dataset into a (value_counts, value_domain) pair.
+
+    Parameters
+    ----------
+    table : DataFrame, mapping of columns, or sequence of records
+        Tabular reliability data where each row/record represents a single rating assigned
+        by a coder to a unit.
+    coder_col : hashable
+        Name or index of the column containing coder identifiers.
+    unit_col : hashable
+        Name or index of the column containing unit identifiers.
+    value_col : hashable
+        Name or index of the column containing assigned values/ratings.
+    value_domain : array_like, optional
+        Explicit domain of possible values. If not provided, it is inferred from unique
+        non-missing values observed in `value_col`.
+    level_of_measurement : string or callable, default "nominal"
+        Level of measurement used to validate the inferred value domain.
+
+    Returns
+    -------
+    value_counts : ndarray, shape (N, V)
+        Number of coders that assigned each value in `value_domain` to each unit.
+    value_domain : ndarray, shape (V,)
+        The ordered domain of values corresponding to the columns of `value_counts`.
+    """
+    c_list, u_list, v_list = _extract_table_columns(table, coder_col, unit_col, value_col)
+    return _columns_to_value_counts(
+        c_list, u_list, v_list, value_domain=value_domain, level_of_measurement=level_of_measurement
+    )
+
+
 def _validate_value_counts_array(raw_counts: Any, name: str) -> npt.NDArray[np.int_]:
     """Convert and validate a 2D array of finite, non-negative integer value counts."""
     counts = _to_numpy_array(raw_counts)
@@ -1464,6 +1588,9 @@ def _prepare_data_and_domain(  # noqa: C901
     all_value_counts: Any = None,
     random_coincidences: Any = None,
     coders_axis: CodersAxis = "rows",
+    coder_col: Any = _DEFAULT_COL,
+    unit_col: Any = _DEFAULT_COL,
+    value_col: Any = _DEFAULT_COL,
 ) -> tuple[npt.NDArray[np.int_], npt.NDArray, npt.NDArray | None]:
     """Validate and prepare value_counts and value_domain from raw data inputs."""
     if coders_axis not in (0, 1, "rows", "row", "columns", "col", "cols"):
@@ -1492,6 +1619,57 @@ def _prepare_data_and_domain(  # noqa: C901
         if all_rel_arr.dtype == object:
             extra_domain_vals = list(_to_domain_array(value_domain)) if value_domain is not None else None
             all_rel_arr = _clean_object_array(all_rel_arr, extra_vals=extra_domain_vals)
+
+    if coder_col is not _DEFAULT_COL or unit_col is not _DEFAULT_COL or value_col is not _DEFAULT_COL:
+        if coder_col is _DEFAULT_COL or unit_col is _DEFAULT_COL or value_col is _DEFAULT_COL:
+            raise ValueError("All three of coder_col, unit_col, and value_col must be specified together.")
+        if reliability_data is None:
+            raise ValueError("A tabular dataset must be provided as reliability_data when specifying column names.")
+        if value_counts is not None:
+            raise ValueError("Cannot provide value_counts when coder_col, unit_col, and value_col are specified.")
+        if transpose_coders and all_reliability_data is None:
+            raise ValueError(
+                "coders_axis='columns' is not supported for tabular reliability_data without all_reliability_data."
+            )
+
+        c_list, u_list, v_list = _extract_table_columns(reliability_data, coder_col, unit_col, value_col)
+        if not (len(c_list) == len(u_list) == len(v_list)):
+            raise ValueError("Columns coder_col, unit_col, and value_col must all have the same length.")
+        if len(c_list) == 0:
+            raise ValueError("The provided table is empty.")
+
+        effective_domain: npt.ArrayLike | Iterable[Any] | None = value_domain
+        if all_rel_arr is not None:
+            all_computed_domain = _domain_from_reliability_data(all_rel_arr)
+            if value_domain is not None:
+                effective_domain = _to_domain_array(value_domain)
+                if not set(all_computed_domain).issubset(set(effective_domain)):
+                    raise ValueError("The reference reliability data contains out-of-domain values.")
+            else:
+                table_valid_v = [
+                    _normalize_scalar(v)
+                    for c, u, v in zip(c_list, u_list, v_list, strict=True)
+                    if not _is_missing(c) and not _is_missing(u) and not _is_missing(v)
+                ]
+                if len(table_valid_v) == 0:
+                    raise ValueError("No valid non-missing ratings found in the table.")
+                combined_vals = list(dict.fromkeys(table_valid_v + list(all_computed_domain)))
+                effective_domain = _domain_from_raw_values(
+                    combined_vals, value_domain=None, level_of_measurement=level_of_measurement
+                )
+
+        res_counts, res_domain = _columns_to_value_counts(
+            c_list,
+            u_list,
+            v_list,
+            value_domain=effective_domain,
+            level_of_measurement=level_of_measurement,
+        )
+        if len(res_domain) <= 1:
+            raise ValueError("There has to be more than one value in the domain.")
+        if (res_counts.sum(axis=-1) <= 1).all():
+            raise ValueError("There has to be at least one unit with values assigned by at least two coders.")
+        return res_counts, res_domain, all_rel_arr
 
     if (reliability_data is None) == (value_counts is None):
         raise ValueError("Either reliability_data or value_counts must be provided, but not both.")
@@ -1648,6 +1826,9 @@ def alpha(
     dtype: type[float] | np.dtype[np.floating] = ...,
     *,
     coders_axis: CodersAxis = ...,
+    coder_col: Any = ...,
+    unit_col: Any = ...,
+    value_col: Any = ...,
     all_reliability_data: Any = ...,
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
@@ -1664,6 +1845,9 @@ def alpha(
     dtype: npt.DTypeLike = ...,
     *,
     coders_axis: CodersAxis = ...,
+    coder_col: Any = ...,
+    unit_col: Any = ...,
+    value_col: Any = ...,
     all_reliability_data: Any = ...,
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
@@ -1680,6 +1864,9 @@ def alpha(
     dtype: npt.DTypeLike = ...,
     *,
     coders_axis: CodersAxis = ...,
+    coder_col: Any = ...,
+    unit_col: Any = ...,
+    value_col: Any = ...,
     all_reliability_data: Any = ...,
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
@@ -1696,6 +1883,9 @@ def alpha(
     dtype: npt.DTypeLike = ...,
     *,
     coders_axis: CodersAxis = ...,
+    coder_col: Any = ...,
+    unit_col: Any = ...,
+    value_col: Any = ...,
     all_reliability_data: Any = ...,
     all_value_counts: Any = ...,
     random_coincidences: Any = ...,
@@ -1711,6 +1901,9 @@ def alpha(
     dtype: npt.DTypeLike = DEFAULT_DTYPE,
     *,
     coders_axis: CodersAxis = "rows",
+    coder_col: Any = _DEFAULT_COL,
+    unit_col: Any = _DEFAULT_COL,
+    value_col: Any = _DEFAULT_COL,
     all_reliability_data: Any = None,
     all_value_counts: Any = None,
     random_coincidences: Any = None,
@@ -1722,7 +1915,7 @@ def alpha(
 
     Parameters
     ----------
-    reliability_data : array_like, DataFrame, tensor, or mapping, optional
+    reliability_data : array_like, DataFrame, tensor, mapping, or tidy table, optional
         Reliability data containing the ratings assigned by coders to units.
         Can be:
         - A 2D array_like, DataFrame (Pandas/Polars), or tensor (PyTorch/JAX) of shape `(M, N)`
@@ -1734,6 +1927,8 @@ def alpha(
           `[{unit1: val, unit2: val}, {unit1: val, ...}]`.
         - A dict of dicts where outer keys represent coders and inner dicts map units to values:
           `{coder1: {unit1: val, ...}, coder2: {unit1: val, ...}}`.
+        - A long/tidy tabular dataset (DataFrame, mapping of columns, or sequence of records)
+          when `coder_col`, `unit_col`, and `value_col` are all specified.
         If it's provided then `value_counts` must not be provided.
 
     value_counts : array_like, with shape (N, V)
@@ -1758,6 +1953,18 @@ def alpha(
         Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and
         `all_reliability_data`). Use `"columns"` or `1` for wide DataFrames where rows are units
         and columns are coders.
+
+    coder_col : hashable, optional
+        Column name or index identifying coders in a long/tidy tabular `reliability_data`.
+        Must be specified together with `unit_col` and `value_col`.
+
+    unit_col : hashable, optional
+        Column name or index identifying units in a long/tidy tabular `reliability_data`.
+        Must be specified together with `coder_col` and `value_col`.
+
+    value_col : hashable, optional
+        Column name or index identifying assigned ratings in a long/tidy tabular `reliability_data`.
+        Must be specified together with `coder_col` and `unit_col`.
 
     all_reliability_data : array_like, with shape (M, N_all), optional
         Reference reliability data matrix representing the full population or reference dataset,
@@ -1873,6 +2080,9 @@ def alpha(
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
         coders_axis=coders_axis,
+        coder_col=coder_col,
+        unit_col=unit_col,
+        value_col=value_col,
     )
 
     dtype = np.dtype(dtype)
@@ -2465,6 +2675,9 @@ def bootstrap_ci(  # noqa: C901
     random_coincidences: Any = None,
     return_distribution: bool = False,
     coders_axis: CodersAxis = "rows",
+    coder_col: Any = _DEFAULT_COL,
+    unit_col: Any = _DEFAULT_COL,
+    value_col: Any = _DEFAULT_COL,
 ) -> BootstrapResult:
     """Compute bootstrap confidence intervals and statistical significance test for Krippendorff's alpha.
 
@@ -2521,6 +2734,15 @@ def bootstrap_ci(  # noqa: C901
     coders_axis : {0, 1, "rows", "columns", "row", "col", "cols"}, default "rows"
         Axis representing coders in 2D array/DataFrame inputs (`reliability_data` and `all_reliability_data`).
         Use `"columns"` or `1` when rows are units and columns are coders.
+    coder_col : hashable, optional
+        Column name or index identifying coders in a long/tidy tabular `reliability_data`.
+        Must be specified together with `unit_col` and `value_col`.
+    unit_col : hashable, optional
+        Column name or index identifying units in a long/tidy tabular `reliability_data`.
+        Must be specified together with `coder_col` and `value_col`.
+    value_col : hashable, optional
+        Column name or index identifying assigned ratings in a long/tidy tabular `reliability_data`.
+        Must be specified together with `coder_col` and `unit_col`.
 
     Returns
     -------
@@ -2578,6 +2800,9 @@ def bootstrap_ci(  # noqa: C901
         all_value_counts=all_value_counts,
         random_coincidences=random_coincidences,
         coders_axis=coders_axis,
+        coder_col=coder_col,
+        unit_col=unit_col,
+        value_col=value_col,
     )
 
     if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar") and (
