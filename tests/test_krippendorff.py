@@ -242,6 +242,8 @@ def test_package_exports() -> None:
         "bipolar_metric",
         "bootstrap_ci",
         "circular_metric",
+        "distance_matrix",
+        "pairwise_metric",
         "polar_metric",
         "table_to_value_counts",
     }

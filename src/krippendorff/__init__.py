@@ -13,6 +13,8 @@ from .krippendorff import (
     bipolar_metric,
     bootstrap_ci,
     circular_metric,
+    distance_matrix,
+    pairwise_metric,
     polar_metric,
     table_to_value_counts,
 )
@@ -32,6 +34,8 @@ __all__ = [
     "bipolar_metric",
     "bootstrap_ci",
     "circular_metric",
+    "distance_matrix",
+    "pairwise_metric",
     "polar_metric",
     "table_to_value_counts",
 ]
