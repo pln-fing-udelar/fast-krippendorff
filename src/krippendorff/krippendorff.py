@@ -1,6 +1,7 @@
 """
-This module provides a function to compute the Krippendorff's alpha statistical measure of the agreement achieved
-when coding a set of units based on the values of a variable.
+Fast computation of Krippendorff's alpha inter-rater reliability measure, bootstrap confidence
+intervals (`bootstrap_ci`), tabular conversion (`table_to_value_counts`), and specialized distance
+metric factories (`circular_metric`, `bipolar_metric`, `polar_metric`).
 
 For more information, see: https://en.wikipedia.org/wiki/Krippendorff%27s_alpha
 
@@ -28,6 +29,7 @@ __all__ = [
     "KrippendorffResult",
     "LevelOfMeasurement",
     "MetricResultScalarType",
+    "ResultScalarType",
     "ValueScalarType",
     "alpha",
     "bipolar_metric",
@@ -90,8 +92,8 @@ class BootstrapResult(NamedTuple):
         $P(\\alpha^* < \\alpha_{\\text{min}} \\mid \\alpha^* \\text{ is defined})$.
         None if `alternative_threshold` was not provided.
     resamples : ndarray or None
-        Array of bootstrap estimates of shape `(n_resamples,)` if `return_distribution` is True,
-        otherwise None.
+        Array of bootstrap estimates of shape `(n_resamples,)` (with `NaN` entries for any
+        degenerate resamples) if `return_distribution` is True, otherwise None.
     """
 
     alpha: float
@@ -716,9 +718,7 @@ def _scale_val_by_exp(val: Any, exp: int, dtype: npt.DTypeLike = DEFAULT_DTYPE) 
     """Scale a scalar val by 2**(-exp)."""
     m, e = _frexp_val(val)
     dtype_obj = np.dtype(dtype)
-    if np.issubdtype(dtype_obj, np.floating):
-        return np.ldexp(dtype_obj.type(m), e - exp)
-    return math.ldexp(m, e - exp)
+    return np.ldexp(dtype_obj.type(m), e - exp)
 
 
 def _scale_bipolar_array(arr: Any, exp: int, dtype: np.dtype) -> npt.NDArray:
@@ -822,19 +822,13 @@ def _bipolar_terms(
         exp1 = max(min_exp, max_v_exp)
         v1_1 = _scale_bipolar_array(v1, exp1, calc_dt)
         v2_1 = _scale_bipolar_array(v2, exp1, calc_dt)
-        if np.issubdtype(calc_dt, np.floating):
-            min_1 = np.ldexp(calc_dt.type(min_m), min_exp - exp1)
-        else:
-            min_1 = math.ldexp(min_m, min_exp - exp1)
+        min_1 = np.ldexp(calc_dt.type(min_m), min_exp - exp1)
         term1_f = (v1_1 - min_1) + (v2_1 - min_1)
 
         exp2 = max(max_exp, max_v_exp)
         v1_2 = _scale_bipolar_array(v1, exp2, calc_dt)
         v2_2 = _scale_bipolar_array(v2, exp2, calc_dt)
-        if np.issubdtype(calc_dt, np.floating):
-            max_2 = np.ldexp(calc_dt.type(max_m), max_exp - exp2)
-        else:
-            max_2 = math.ldexp(max_m, max_exp - exp2)
+        max_2 = np.ldexp(calc_dt.type(max_m), max_exp - exp2)
         term2_f = (max_2 - v1_2) + (max_2 - v2_2)
 
         diff_1 = v1_1 - v2_1
@@ -1080,7 +1074,7 @@ def _random_coincidences(
 def _distances(
     value_domain: npt.NDArray[ValueScalarType],
     distance_metric: DistanceMetric,
-    n_v: npt.NDArray[np.int_],
+    n_v: npt.NDArray[MetricResultScalarType],
     dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
 ) -> npt.NDArray[MetricResultScalarType]:
     """Distances of the different possible values.
@@ -1111,7 +1105,7 @@ def _distances(
         value_domain[np.newaxis, :],
         i1=indices[:, np.newaxis],
         i2=indices[np.newaxis, :],
-        n_v=n_v,  # ty:ignore[invalid-argument-type]
+        n_v=n_v,
         dtype=dtype,
     )
 
@@ -1386,10 +1380,7 @@ def _clean_object_array(arr: npt.NDArray, extra_vals: Sequence[Any] | None = Non
         elif all(isinstance(v, bool) for v in non_nan):
             if not any(isinstance(v, float) and np.isnan(v) for v in out.flat):
                 return out.astype(bool)
-            return out
-        elif all(isinstance(v, str) for v in non_nan):
-            # Retain object array for strings to avoid fixed-width Unicode memory blowup
-            return out
+    # Retain object dtype for strings (avoids fixed-width Unicode blowup) and other/mixed types
     return out
 
 
@@ -1711,7 +1702,7 @@ def table_to_value_counts(
         Explicit domain of possible values. If not provided, it is inferred from unique
         non-missing values observed in `value_col`.
     level_of_measurement : string or callable, default "nominal"
-        Level of measurement used to validate the inferred value domain.
+        Level of measurement used to validate the explicit or inferred value domain.
 
     Returns
     -------
@@ -2066,9 +2057,10 @@ def alpha(
     reliability_data : array_like, DataFrame, tensor, mapping, or tidy table, optional
         Reliability data containing the ratings assigned by coders to units.
         Can be:
-        - A 2D array_like, DataFrame (Pandas/Polars), or tensor (PyTorch/JAX) of shape `(M, N)`
-          (or `(N, M)` when `coders_axis="columns"`), where `M` is the number of coders and `N`
-          is the unit count. Missing rates are represented with `np.nan`, `None`, or `pd.NA`.
+        - A 2D array_like, DataFrame (Pandas/Polars), tensor (PyTorch/JAX/CuPy), or Array-API
+          (`__dlpack__`) array of shape `(M, N)` (or `(N, M)` when `coders_axis="columns"`), where
+          `M` is the number of coders and `N` is the unit count. Missing rates are represented with
+          `np.nan`, `None`, or `pd.NA`.
         - A column-oriented mapping of equal-length sequences `{col: [v1, v2, ...]}`, treated
           like a DataFrame (keys are columns; pass `coders_axis="columns"` when keys are coders).
         - A sequence of dicts where each dict represents a coder mapping units to values:
@@ -2832,9 +2824,12 @@ def bootstrap_ci(  # noqa: C901
 
     Parameters
     ----------
-    reliability_data : array_like or mapping or sequence of mappings, optional
-        Reliability data matrix with shape `(M, N)` (where `M` is the number of coders/raters and `N` is the
-        number of units/items), or dictionary representation. Missing values are represented by `np.nan`.
+    reliability_data : array_like, DataFrame, tensor, mapping, or tidy table, optional
+        Reliability data in any format accepted by `alpha`: a 2D array_like, DataFrame
+        (Pandas/Polars), tensor (PyTorch/JAX/CuPy), or Array-API (`__dlpack__`) array of shape
+        `(M, N)` (or `(N, M)` when `coders_axis="columns"`), a column-oriented mapping, a dict or
+        sequence of dicts, or a long/tidy tabular dataset (with `coder_col`, `unit_col`, and
+        `value_col`). Missing values are represented by `np.nan`, `None`, or `pd.NA`.
         Either `reliability_data` or `value_counts` must be provided, but not both.
     value_counts : array_like, with shape (N, V), optional
         Number of coders that assigned a certain value to a determined unit, where N is the number of units
@@ -2898,7 +2893,8 @@ def bootstrap_ci(  # noqa: C901
         - `confidence_interval`: `(ci_low, ci_high)` tuple.
         - `standard_error`: estimated bootstrap standard error.
         - `q_value`: Krippendorff $q$-value if `alternative_threshold` is provided, else None.
-        - `resamples`: array of shape `(n_resamples,)` if `return_distribution` is True, else None.
+        - `resamples`: array of shape `(n_resamples,)` (with `NaN` for any degenerate resamples)
+          if `return_distribution` is True, else None.
 
     Examples
     --------
@@ -2914,7 +2910,7 @@ def bootstrap_ci(  # noqa: C901
     >>> round(res.ci_low, 3) <= round(res.alpha, 3) <= round(res.ci_high, 3)
     True
     """
-    if not (isinstance(confidence_level, (int, float, np.floating)) and 0.0 < confidence_level < 1.0):
+    if not (isinstance(confidence_level, (float, np.floating)) and 0.0 < confidence_level < 1.0):
         raise ValueError("confidence_level must be between 0 and 1.")
 
     if not (isinstance(n_resamples, (int, np.integer)) and n_resamples >= 2):

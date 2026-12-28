@@ -1,11 +1,12 @@
 name: Publish
 on:
   release:
-    types: [ created ]
+    types: [ published ]
 jobs:
   deploy:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v7

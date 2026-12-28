@@ -227,7 +227,7 @@ def test_error_unsupported_dtype_kind() -> None:
 
 
 def test_package_exports() -> None:
-    for name in [
+    expected = {
         "DEFAULT_DTYPE",
         "AlphaResult",
         "BootstrapResult",
@@ -236,11 +236,18 @@ def test_package_exports() -> None:
         "KrippendorffResult",
         "LevelOfMeasurement",
         "MetricResultScalarType",
+        "ResultScalarType",
         "ValueScalarType",
         "alpha",
+        "bipolar_metric",
         "bootstrap_ci",
+        "circular_metric",
+        "polar_metric",
         "table_to_value_counts",
-    ]:
+    }
+    assert set(krippendorff.__all__) == expected
+    assert set(krippendorff.krippendorff.__all__) == expected
+    for name in expected:
         assert hasattr(krippendorff, name)
 
 

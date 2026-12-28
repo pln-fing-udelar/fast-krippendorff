@@ -71,7 +71,7 @@ def test_jaccard_and_masi_pairwise_distances_exact() -> None:
         ],
         dtype=object,
     )
-    n_v = np.ones(len(domain), dtype=np.int_)
+    n_v = np.ones(len(domain), dtype=np.float64)
     d_jac = krippendorff.krippendorff._distances(
         domain, krippendorff.krippendorff._distance_metric("jaccard"), n_v, dtype=np.dtype(np.float64)
     )
@@ -104,7 +104,7 @@ def test_set_metrics_dense_sparse_and_general_broadcast_paths(monkeypatch: pytes
         dtype=object,
     )
     idx = np.arange(len(domain))
-    n_v = np.ones(len(domain), dtype=np.int_)
+    n_v = np.ones(len(domain), dtype=np.float64)
 
     # Dense BLAS path
     d_jac_dense = krippendorff.krippendorff._jaccard_metric(
