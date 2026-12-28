@@ -1318,8 +1318,17 @@ def _to_numpy_array(data: Any, dtype: Any = None) -> npt.NDArray:  # noqa: C901
         data = data.to_numpy()
     elif hasattr(data, "numpy") and callable(data.numpy):
         data = data.numpy()
+    elif (
+        not isinstance(data, Mapping)
+        and hasattr(data, "__cuda_array_interface__")
+        and hasattr(data, "get")
+        and callable(data.get)
+    ):
+        data = data.get()
     elif hasattr(data, "__array__") or hasattr(data, "__array_interface__"):
         data = np.asarray(data)
+    elif hasattr(data, "__dlpack__") and callable(data.__dlpack__):
+        data = np.from_dlpack(data)
     elif hasattr(data, "values") and not callable(data.values):
         data = np.asarray(data.values)
     elif (
