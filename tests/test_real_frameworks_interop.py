@@ -42,8 +42,8 @@ def test_real_pandas_wide_and_nullable_dtypes() -> None:
     )
 
     b = 2**53
-    df_large_mixed = pd.DataFrame({"c1": [0.0, b, b + 1], "c2": [0.0, b + 1, b]})
-    assert np.isclose(alpha(df_large_mixed, coders_axis="columns", level_of_measurement="nominal"), 1.0 / 6.0)
+    df_large_mixed = pd.DataFrame({"u0": [0.0, 0.0], "u1": [b, b + 1], "u2": [b + 1, b]})
+    assert np.isclose(alpha(df_large_mixed, level_of_measurement="nominal"), 1.0 / 6.0)
 
     # Mixed int64 + uint64 preserves 2**63 + 1 vs 2**63 + 2
     df_int_uint = pd.DataFrame(

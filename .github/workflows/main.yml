@@ -69,7 +69,7 @@ jobs:
         run: uv sync --locked
       - name: Install optional interop frameworks (CPU-only)
         run: |
-          uv pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch
+          uv pip install --index https://download.pytorch.org/whl/cpu torch
           uv pip install pandas polars jax
       - name: Verify framework imports and run interop smoke tests
         run: |
