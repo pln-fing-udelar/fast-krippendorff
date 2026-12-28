@@ -155,7 +155,10 @@ class DistanceMetric(Protocol):
         """
 
 
-LevelOfMeasurement = Literal["nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar"] | DistanceMetric
+LevelOfMeasurement = (
+    Literal["nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar", "jaccard", "masi"]
+    | DistanceMetric
+)
 CodersAxis = Literal[0, 1, "rows", "columns", "row", "col", "cols"]
 
 
@@ -251,10 +254,134 @@ def _ratio_metric(
     ).astype(dtype)
 
 
+_SET_MATRIX_MAX_ELEMENTS = 5_000_000
+
+
+def _as_frozenset(val: Any, metric_name: str) -> frozenset[Any]:
+    """Validate and normalize a set-valued element for Jaccard/MASI metrics."""
+    if not isinstance(val, (set, frozenset)):
+        raise ValueError(f"Level of measurement {metric_name!r} requires set-valued ratings (set or frozenset).")
+    return _normalize_scalar(val)
+
+
+def _build_set_indicator_matrix(sets: list[frozenset[Any]], label_to_idx: dict[Any, int]) -> npt.NDArray[np.float64]:
+    """Build a binary (len(sets), len(label_to_idx)) indicator matrix for vectorized set intersections."""
+    mat = np.zeros((len(sets), len(label_to_idx)), dtype=np.float64)
+    for i, s in enumerate(sets):
+        if s:
+            mat[i, [label_to_idx[elem] for elem in s]] = 1.0
+    return mat
+
+
+def _set_cardinalities_2d_broadcast(
+    flat1: list[frozenset[Any]],
+    flat2: list[frozenset[Any]],
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Compute pairwise (inter, sizes1, sizes2) for (V1, 1) vs (1, V2) set arrays."""
+    sizes1 = np.array([len(s) for s in flat1], dtype=np.int64)[:, np.newaxis]
+    sizes2 = np.array([len(s) for s in flat2], dtype=np.int64)[np.newaxis, :]
+    same_operands = len(flat1) == len(flat2) and flat1 == flat2
+    label_to_idx: dict[Any, int] = {}
+    for s in flat1 if same_operands else (*flat1, *flat2):
+        for elem in s:
+            if elem not in label_to_idx:
+                label_to_idx[elem] = len(label_to_idx)
+    n_labels = len(label_to_idx)
+    if n_labels == 0:
+        return np.zeros((len(flat1), len(flat2)), dtype=np.int64), sizes1, sizes2
+    if (len(flat1) + len(flat2)) * n_labels <= _SET_MATRIX_MAX_ELEMENTS:
+        m1 = _build_set_indicator_matrix(flat1, label_to_idx)
+        m2 = m1 if same_operands else _build_set_indicator_matrix(flat2, label_to_idx)
+        inter = np.rint(m1 @ m2.T).astype(np.int64)
+        return inter, sizes1, sizes2
+    inter = np.empty((len(flat1), len(flat2)), dtype=np.int64)
+    for i, s1 in enumerate(flat1):
+        for j, s2 in enumerate(flat2):
+            inter[i, j] = len(s1 & s2)
+    return inter, sizes1, sizes2
+
+
+def _set_cardinalities(
+    v1: npt.NDArray[Any],
+    v2: npt.NDArray[Any],
+    metric_name: str,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Compute pairwise (inter, sizes1, sizes2) integer arrays for set-valued operands."""
+    flat1 = [_as_frozenset(x, metric_name) for x in v1.flat]
+    flat2 = [_as_frozenset(x, metric_name) for x in v2.flat]
+    if v1.ndim == 2 and v2.ndim == 2 and v1.shape[1] == 1 and v2.shape[0] == 1:
+        return _set_cardinalities_2d_broadcast(flat1, flat2)
+
+    arr1 = np.empty(v1.shape, dtype=object)
+    arr1.flat[:] = flat1
+    arr2 = np.empty(v2.shape, dtype=object)
+    arr2.flat[:] = flat2
+    b1, b2 = np.broadcast_arrays(arr1, arr2)
+    inter = np.empty(b1.shape, dtype=np.int64)
+    sizes1 = np.empty(b1.shape, dtype=np.int64)
+    sizes2 = np.empty(b1.shape, dtype=np.int64)
+    for idx in np.ndindex(b1.shape):
+        s1 = b1[idx]
+        s2 = b2[idx]
+        sizes1[idx] = len(s1)
+        sizes2[idx] = len(s2)
+        inter[idx] = len(s1 & s2)
+    return inter, sizes1, sizes2
+
+
+def _jaccard_metric(
+    v1: npt.NDArray[ValueScalarType],
+    v2: npt.NDArray[ValueScalarType],
+    i1: npt.NDArray[np.int_],
+    i2: npt.NDArray[np.int_],
+    n_v: npt.NDArray[np.number],
+    dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+) -> npt.NDArray[MetricResultScalarType]:
+    """Metric for set-valued (multi-label) data using Jaccard distance."""
+    inter, sizes1, sizes2 = _set_cardinalities(v1, v2, "jaccard")
+    union = sizes1 + sizes2 - inter
+    real_dtype = np.empty((), dtype=dtype).real.dtype
+    calc_dtype = np.float64 if np.issubdtype(real_dtype, np.floating) and real_dtype.itemsize < 8 else real_dtype
+    res = np.divide(
+        (union - inter).astype(calc_dtype),
+        union.astype(calc_dtype),
+        out=np.zeros(union.shape, dtype=calc_dtype),
+        where=union > 0,
+    )
+    return res.astype(dtype)
+
+
+def _masi_metric(
+    v1: npt.NDArray[ValueScalarType],
+    v2: npt.NDArray[ValueScalarType],
+    i1: npt.NDArray[np.int_],
+    i2: npt.NDArray[np.int_],
+    n_v: npt.NDArray[np.number],
+    dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
+) -> npt.NDArray[MetricResultScalarType]:
+    """Metric for set-valued (multi-label) data using Passonneau's (2006) MASI distance."""
+    inter, sizes1, sizes2 = _set_cardinalities(v1, v2, "masi")
+    union = sizes1 + sizes2 - inter
+    # Monotonicity numerator m_num in {0, 1, 2, 3} representing M = m_num / 3:
+    #   0 (disjoint), 1 (partial overlap), 2 (strict subset/superset), 3 (identical).
+    m_num = np.where(inter > 0, 1 + (inter == sizes1).astype(np.int64) + (inter == sizes2).astype(np.int64), 0)
+    real_dtype = np.empty((), dtype=dtype).real.dtype
+    calc_dtype = np.float64 if np.issubdtype(real_dtype, np.floating) and real_dtype.itemsize < 8 else real_dtype
+    res = np.divide(
+        (3 * union - m_num * inter).astype(calc_dtype),
+        (3 * union).astype(calc_dtype),
+        out=np.zeros(union.shape, dtype=calc_dtype),
+        where=union > 0,
+    )
+    return res.astype(dtype)
+
+
 setattr(_nominal_metric, "marginal_dependent", False)  # noqa: B010
 setattr(_ordinal_metric, "marginal_dependent", True)  # noqa: B010
 setattr(_interval_metric, "marginal_dependent", False)  # noqa: B010
 setattr(_ratio_metric, "marginal_dependent", False)  # noqa: B010
+setattr(_jaccard_metric, "marginal_dependent", False)  # noqa: B010
+setattr(_masi_metric, "marginal_dependent", False)  # noqa: B010
 
 
 def _has_complex(arr: npt.NDArray) -> bool:
@@ -996,7 +1123,8 @@ def _distance_metric(level_of_measurement: LevelOfMeasurement) -> DistanceMetric
     ----------
     level_of_measurement : string or callable
         Steven's level of measurement of the variable.
-        It must be one of "nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar", or a callable.
+        It must be one of "nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar",
+        "jaccard", "masi", or a callable.
 
     Returns
     -------
@@ -1011,6 +1139,8 @@ def _distance_metric(level_of_measurement: LevelOfMeasurement) -> DistanceMetric
         "circular": _circular_metric,
         "bipolar": _bipolar_metric,
         "polar": _bipolar_metric,
+        "jaccard": _jaccard_metric,
+        "masi": _masi_metric,
     }.get(level_of_measurement, level_of_measurement)  # ty:ignore[invalid-return-type]
 
 
@@ -1138,9 +1268,13 @@ def _is_homogeneous_native_numeric_df(data: Any) -> bool:
 
 
 def _normalize_scalar(val: Any) -> Any:
-    """Normalize numeric and boolean scalars to standard Python types to ensure exact comparison."""
+    """Normalize numeric, boolean, and set-valued scalars to standard Python types for exact comparison."""
     if _is_missing(val):
         return np.nan
+    if isinstance(val, (set, frozenset)):
+        if any(_is_missing(elem) for elem in val):
+            raise ValueError("Set-valued ratings cannot contain missing values.")
+        return frozenset(_normalize_scalar(elem) for elem in val)
     if isinstance(val, (bool, np.bool_)):
         return bool(val)
     if isinstance(val, (int, np.integer)):
@@ -1319,6 +1453,55 @@ def _extract_coder_dicts(
     return list(data)
 
 
+def _validate_metric_domain(domain_arr: npt.NDArray, level_of_measurement: LevelOfMeasurement) -> None:
+    """Validate that domain element types are compatible with the chosen level_of_measurement."""
+    if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar"):
+        if np.iscomplexobj(domain_arr) or any(isinstance(v, (complex, np.complexfloating)) for v in domain_arr):
+            raise ValueError(f"Level of measurement {level_of_measurement!r} does not support complex values.")
+        if any(isinstance(v, (set, frozenset)) for v in domain_arr):
+            raise ValueError(f"Level of measurement {level_of_measurement!r} does not support set-valued ratings.")
+    elif level_of_measurement in ("jaccard", "masi"):
+        if not all(isinstance(v, (set, frozenset)) for v in domain_arr):
+            raise ValueError(
+                f"Level of measurement {level_of_measurement!r} requires set-valued ratings (set or frozenset)."
+            )
+
+
+def _validate_inferred_domain(domain_arr: npt.NDArray, level_of_measurement: LevelOfMeasurement) -> None:
+    """Validate that an inferred (unordered) domain is permitted for the given level_of_measurement."""
+    if level_of_measurement in ("jaccard", "masi") and not all(isinstance(v, (set, frozenset)) for v in domain_arr):
+        raise ValueError(
+            f"Level of measurement {level_of_measurement!r} requires set-valued ratings (set or frozenset)."
+        )
+    if len(domain_arr) == 0 or level_of_measurement == "nominal":
+        return
+    all_numeric = all(_is_numeric_scalar(v) for v in domain_arr)
+    all_str = all(isinstance(v, (str, bytes)) for v in domain_arr)
+    all_bool = all(isinstance(v, (bool, np.bool_)) for v in domain_arr)
+    all_set = all(isinstance(v, frozenset) for v in domain_arr)
+    if all_str:
+        raise ValueError(
+            "When using strings, an ordered value_domain is required for level_of_measurement other than 'nominal'."
+        )
+    if all_bool:
+        raise ValueError(
+            "When using booleans, an ordered value_domain is required for level_of_measurement other than 'nominal'."
+        )
+    if all_set:
+        if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar"):
+            raise ValueError(f"Level of measurement {level_of_measurement!r} does not support set-valued ratings.")
+        if level_of_measurement not in ("nominal", "jaccard", "masi"):
+            raise ValueError(
+                "When using sets, an ordered value_domain is required"
+                " for level_of_measurement other than 'nominal', 'jaccard', or 'masi'."
+            )
+        return
+    if not all_numeric:
+        raise ValueError(
+            "When using mixed types, an ordered value_domain is required for level_of_measurement other than 'nominal'."
+        )
+
+
 def _domain_from_raw_values(
     distinct_values: Sequence[Any],
     value_domain: npt.ArrayLike | Iterable[Any] | None,
@@ -1326,51 +1509,23 @@ def _domain_from_raw_values(
 ) -> npt.NDArray:
     """Compute and validate the value domain from extracted mapping values."""
     unique_vals = list(dict.fromkeys(_normalize_scalar(v) for v in distinct_values))
-    try:
-        unique_vals = sorted(unique_vals)
-    except TypeError:
-        pass
+    if not any(isinstance(v, frozenset) for v in unique_vals):
+        try:
+            unique_vals = sorted(unique_vals)
+        except TypeError:
+            pass
 
-    all_numeric = all(_is_numeric_scalar(v) for v in unique_vals)
-    all_str = all(isinstance(v, str) for v in unique_vals)
-    all_bytes = all(isinstance(v, bytes) for v in unique_vals)
-    all_bool = all(isinstance(v, bool) for v in unique_vals)
-    has_mixed_types = not (all_numeric or all_str or all_bytes or all_bool)
     computed_domain = _to_domain_array(unique_vals)
 
     if value_domain is None:
-        if has_mixed_types and level_of_measurement != "nominal":
-            raise ValueError(
-                "When using mixed types, an ordered value_domain is required "
-                "for level_of_measurement other than 'nominal'."
-            )
-        if (
-            len(distinct_values) > 0
-            and isinstance(distinct_values[0], (str, bytes))
-            and level_of_measurement != "nominal"
-        ):
-            raise ValueError(
-                "When using strings, an ordered value_domain is required for level_of_measurement other than 'nominal'."
-            )
-        if (
-            len(distinct_values) > 0
-            and isinstance(distinct_values[0], (bool, np.bool_))
-            and level_of_measurement != "nominal"
-        ):
-            raise ValueError(
-                "When using booleans, an ordered value_domain is required"
-                " for level_of_measurement other than 'nominal'."
-            )
+        _validate_inferred_domain(computed_domain, level_of_measurement)
         return computed_domain
 
     domain_arr = _to_domain_array(value_domain)
     domain_set = set(domain_arr)
     if any(v not in domain_set for v in unique_vals):
         raise ValueError("The reliability data contains out-of-domain values.")
-    if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar") and (
-        np.iscomplexobj(domain_arr) or any(isinstance(v, (complex, np.complexfloating)) for v in domain_arr)
-    ):
-        raise ValueError(f"Level of measurement {level_of_measurement!r} does not support complex values.")
+    _validate_metric_domain(domain_arr, level_of_measurement)
     return domain_arr
 
 
@@ -1413,12 +1568,13 @@ def _domain_from_reliability_data(reliability_data: npt.NDArray) -> npt.NDArray:
     elif kind == "O":
         unique_vals = list(dict.fromkeys(_normalize_scalar(v) for v in reliability_data.flat if not _is_missing(v)))
         if len(unique_vals) > 0 and all(
-            _is_numeric_scalar(v) or isinstance(v, (str, bytes, bool)) for v in unique_vals
+            _is_numeric_scalar(v) or isinstance(v, (str, bytes, bool, frozenset)) for v in unique_vals
         ):
-            try:
-                unique_vals = sorted(unique_vals)
-            except TypeError:
-                pass
+            if not any(isinstance(v, frozenset) for v in unique_vals):
+                try:
+                    unique_vals = sorted(unique_vals)
+                except TypeError:
+                    pass
             return _to_domain_array(unique_vals)
     raise ValueError(f"Don't know how to construct value domain for dtype kind {kind}.")
 
@@ -1508,8 +1664,10 @@ def _columns_to_value_counts(  # noqa: C901
         domain_arr = _domain_from_raw_values(distinct_v, value_domain=None, level_of_measurement=level_of_measurement)
 
     val_map = {val: i for i, val in enumerate(domain_arr)}
-    if value_domain is not None and any(v not in val_map for v in valid_v):
-        raise ValueError("The reliability data contains out-of-domain values.")
+    if value_domain is not None:
+        if any(v not in val_map for v in valid_v):
+            raise ValueError("The reliability data contains out-of-domain values.")
+        _validate_metric_domain(domain_arr, level_of_measurement)
 
     unit_arr = np.array(valid_u_indices, dtype=np.int_)
     val_arr = np.array([val_map[v] for v in valid_v], dtype=np.int_)
@@ -1706,10 +1864,11 @@ def _prepare_data_and_domain(  # noqa: C901
 
             if all_computed_domain is not None:
                 combined_vals = list(dict.fromkeys(list(computed_value_domain) + list(all_computed_domain)))
-                try:
-                    combined_vals = sorted(combined_vals)
-                except TypeError:
-                    pass
+                if not any(isinstance(v, frozenset) for v in combined_vals):
+                    try:
+                        combined_vals = sorted(combined_vals)
+                    except TypeError:
+                        pass
                 combined_computed_domain = _to_domain_array(combined_vals)
             else:
                 combined_computed_domain = computed_value_domain
@@ -1717,27 +1876,8 @@ def _prepare_data_and_domain(  # noqa: C901
             if value_domain is None:
                 kind = rel_arr.dtype.kind
                 all_kind = all_rel_arr.dtype.kind if all_rel_arr is not None else None
-                if (
-                    kind in {"U", "S", "O", "b"} or all_kind in {"U", "S", "O", "b"}
-                ) and level_of_measurement != "nominal":
-                    all_numeric = all(_is_numeric_scalar(v) for v in combined_computed_domain)
-                    all_str = all(isinstance(v, (str, bytes)) for v in combined_computed_domain)
-                    all_bool = all(isinstance(v, (bool, np.bool_)) for v in combined_computed_domain)
-                    if all_str:
-                        raise ValueError(
-                            "When using strings, an ordered value_domain is required"
-                            " for level_of_measurement other than 'nominal'."
-                        )
-                    if all_bool:
-                        raise ValueError(
-                            "When using booleans, an ordered value_domain is required"
-                            " for level_of_measurement other than 'nominal'."
-                        )
-                    if not all_numeric:
-                        raise ValueError(
-                            "When using mixed types, an ordered value_domain is required"
-                            " for level_of_measurement other than 'nominal'."
-                        )
+                if kind in {"U", "S", "O", "b"} or all_kind in {"U", "S", "O", "b"}:
+                    _validate_inferred_domain(combined_computed_domain, level_of_measurement)
                 res_domain = combined_computed_domain
             else:
                 res_domain = _to_domain_array(value_domain)
@@ -1944,7 +2084,8 @@ def alpha(
 
     level_of_measurement : string or callable
         Steven's level of measurement of the variable.
-        It must be one of "nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar", or a callable.
+        It must be one of "nominal", "ordinal", "interval", "ratio", "circular", "bipolar", "polar",
+        "jaccard", "masi", or a callable. Use "jaccard" or "masi" for multi-label / set-valued ratings.
 
     dtype : data-type
         Result and computation data-type.
@@ -2089,10 +2230,7 @@ def alpha(
     if not np.issubdtype(dtype, np.inexact):
         raise ValueError("`dtype` must be an inexact type.")
 
-    if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar") and (
-        np.iscomplexobj(value_domain) or any(isinstance(v, (complex, np.complexfloating)) for v in value_domain)
-    ):
-        raise ValueError(f"Level of measurement {level_of_measurement!r} does not support complex values.")
+    _validate_metric_domain(value_domain, level_of_measurement)
 
     distance_metric = _distance_metric(level_of_measurement)
 
@@ -2697,8 +2835,8 @@ def bootstrap_ci(  # noqa: C901
         Possible values the units can take. If None, it is inferred from data.
     level_of_measurement : string or callable, default "interval"
         Metric for difference measurement. One of "nominal", "ordinal", "interval", "ratio", "circular",
-        "bipolar", "polar", or a custom DistanceMetric callable. For custom callable metrics, distances
-        are recomputed per bootstrap resample by default (since DistanceMetric accepts marginal counts n_v).
+        "bipolar", "polar", "jaccard", "masi", or a custom DistanceMetric callable. For custom callable metrics,
+        distances are recomputed per bootstrap resample by default (since DistanceMetric accepts marginal counts n_v).
         If a custom metric does not depend on marginals, setting `metric.marginal_dependent = False` enables
         the faster vectorized bootstrap path.
     dtype : data-type, default np.float64
@@ -2805,10 +2943,7 @@ def bootstrap_ci(  # noqa: C901
         value_col=value_col,
     )
 
-    if level_of_measurement in ("interval", "ratio", "circular", "bipolar", "polar") and (
-        np.iscomplexobj(domain) or any(isinstance(v, (complex, np.complexfloating)) for v in domain)
-    ):
-        raise ValueError(f"Level of measurement {level_of_measurement!r} does not support complex values.")
+    _validate_metric_domain(domain, level_of_measurement)
 
     if all_value_counts is not None:
         all_value_counts = _validate_value_counts_array(all_value_counts, "all_value_counts")
